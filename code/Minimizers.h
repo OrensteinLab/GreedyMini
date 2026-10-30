@@ -1,18 +1,14 @@
 #pragma once
 
-bool parse_arguments(int argc, char* argv[],
-    std::string& mode,
-    std::string& path,
-    std::string& name,
-    uint32_t& greedyE_runs,
-    uint32_t& greedyP_runs,
-    uint32_t& max_swapper_time_minutes,
-    std::string& output_folder,
-    double& min_alpha,
-    double& max_alpha,
-    std::string& version_id,
-    uint32_t& w,
-    uint32_t& k,
-    uint32_t& n_cores,
-    uint32_t& k_extended,
-    std::string& save_format);
+#include <string>
+#include "config.h"
+
+bool parse_arguments(int argc, char* argv[], Config& config);
+void print_usage(const char* prog_name);
+
+void run_create(Config& config);
+void run_improve(Config& config);
+void run_measure(Config& config);
+void run_extend_k(Config& config);
+void run_export(Config& config);
+void run_interactive_menu(Config& config);

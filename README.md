@@ -1,255 +1,263 @@
 # GreedyMini
 
-A toolkit to create low-density DNA minimizer orders using a greedy approach, first proposed in the paper *GreedyMini: Generating low-density DNA minimizers*. 
+A toolkit to create low-density DNA minimizer orders using a greedy approach, first proposed in the paper *GreedyMini: Generating low-density DNA minimizers*.
+
+> For the original codebase and experimental scripts used in the original paper, please refer to the [paper release (commit a67eb90)](https://github.com/OrensteinLab/GreedyMini/tree/a67eb90dc278ea78111a76d5813cf2ac7662b0ae).
 
 ## Table of Contents
 
 - [Introduction](#introduction)
 - [Precalculated Minimizers](#precalculated-minimizers)
 - [Prerequisites](#prerequisites)
-- [Installation and Compilation](#installation-and-compilation)
-- [Usage](#usage)
-  - [GM-expected: Generating Minimizers For Expected Density](#gm-expected-generating-minimizers-for-expected-density)
-  - [GM-particular: Generating Minimizers For Particular Density](#gm-particular-generating-minimizers-for-particular-density)
-  - [GM-improve: Generating Minimizers for Large W](#gm-improve-generating-minimizers-for-large-w)
-  - [GM-k: Generating Minimizers for Large K](#gm-k-generating-minimizers-for-large-k)
+- [Installation](#installation)
+- [Interactive Menu Mode](#interactive-menu-mode)
+- [Usage (CLI Commands)](#usage-cli-commands)
+  - [GM-create: Generating Minimizers (GreedyE / GreedyCan)](#gm-create-generating-minimizers-greedye--greedycan)
+  - [GM-improve: Improving Minimizers via Swapper](#gm-improve-improving-minimizers-via-swapper)
+  - [GM-measure: Measuring Density](#gm-measure-measuring-density)
+  - [GM-k: Generating Minimizers for Large K (k-Extension)](#gm-k-generating-minimizers-for-large-k-k-extension)
 - [Accessing the Minimizers](#accessing-the-minimizers)
   - [Exporting the Minimizers](#exporting-the-minimizers)
   - [Loading the Minimizers to Memory](#loading-the-minimizers-to-memory)
-- [Miscellaneous](#miscellaneous)
-  - [Compiling GreedyMini Manually](#compiling-greedymini-manually)
-  - [Running Paper Tests](#running-paper-tests)
+- [Changelog](CHANGELOG.md)
+- [Citation](#citation)
 - [Contact](#contact)
 
 ## Introduction
 
-All methods described here generate a *binary* minimizer order, in order to transform the binary minimizer to a DNA minimizer, we first encode the DNA sequence into binary, we then apply the GreedyMini order on the odd bits, apply a lexicographical order on the even bits (or any other order) and then concatenate the results to get the final rank. The upper bounds for DNA density shown in this toolkit are for the lowest density order between: (1) extending a binary minimizer to DNA using odd bits for GreedyMini and even for lexicographic (2) extending a binary minimizer to DNA using even bits for GreedyMini and odd bits for lexicographic. Note that in both cases the most significant bits come from GreedyMini when calculating the final rank.
+All methods described here generate a *binary* minimizer order. In order to transform the binary minimizer to a DNA minimizer, we first encode the DNA sequence into binary, apply the GreedyMini order on the odd bits, apply a lexicographical order on the even bits (or any other order), and then concatenate the results to get the final rank. The upper bounds for DNA density shown in this toolkit are for the lowest density order between: (1) extending a binary minimizer to DNA using odd bits for GreedyMini and even for lexicographical (2) extending a binary minimizer to DNA using even bits for GreedyMini and odd bits for lexicographical. Note that in both cases the most significant bits come from GreedyMini when calculating the final rank.
 
 <img src="github%20figures/example_binary_to_dna.png" alt="Extending to DNA" width="1200">
 
-To generate minimizers for various w and k values, we recommend first running GM-expected to generate a minimizer for the set of required w and k values. In case GM-expected would take too much time (i.e., w+k is large), one can generate an minimizer for smaller value of w or k, and then extend them using GM-improve or GM-k, respectively. Usually it's better to run for smaller w and run GM-improve. 
+To generate minimizers for various $w$ and $k$ values, we recommend first running `create` to generate a minimizer for the set of required $w$ and $k$ values. In case `create` takes too much time (i.e., $w+k$ is large), one can generate a minimizer for smaller values of $w$ or $k$, and then extend them using `improve` or `extend_k`, respectively. Usually it's better to run for smaller $w$ and run `improve`.
 
-Another option, is to generate a minimizer for k' < k, and then rank the first k' bits using GreedyMini and rank the rest lexicographically (Before extending to DNA), very similarly to how we concatenate the ranks in the figure.  One can also generate a minimizer for w' < w (as it would still rank all k-mers) and use that. If time allows it's always better to either generate a minimizer from GM-expected, or GM-improve and use the aforementioned methods only if necessary.
+Another option is to generate a minimizer for $k' < k$, and then rank the first $k'$ bits using GreedyMini and rank the rest lexicographically (before extending to DNA), very similarly to how we concatenate the ranks in the figure. One can also generate a minimizer for $w' < w$ (as it would still rank all $k$-mers) and use that. If time allows it is always better to generate a minimizer directly or run the Swapper optimizer.
 
 ## Precalculated Minimizers
-We provide minimizers that were generated during our benchmarking of GreedyMini in [here](minimizer%20loading%20example).
+
+Precalculated lowest-density minimizer orders (both standard and canonical) for various combinations of window size $w$ and $k$-mer size $k$ are available in the dedicated [Minimizers repository](https://github.com/OrensteinLab/Minimizers).
+
+For testing and demonstration, an example order (`example_order_w10_k11.gm`) alongside standalone loader scripts (Python, C++, C, Rust) is provided in [`minimizer loading example`](minimizer%20loading%20example).
 
 ## Prerequisites
 
-Before you begin, ensure you have the following:
+Before you begin, ensure you have a **64-bit system** (Linux x86_64 / ARM64, macOS Apple Silicon / Intel, or Windows x64).
 
-- **64-bit system**: Required to run the binaries or compile GreedyMini.
-- **C++ Compiler**: Only required if you are compiling GreedyMini yourself (supports C++20, e.g., `g++` version 10 or higher).
+## Installation
 
-## Installation and Compilation
+Precompiled standalone binaries are available for **Linux**, **macOS**, and **Windows**. You can download them from the [GitHub Releases page](https://github.com/OrensteinLab/GreedyMini/releases).
 
-Precompiled binaries are available for **Ubuntu** and **macOS**. You can download them from the [GitHub release page](https://github.com/OrensteinLab/GreedyMini/releases).
-If you are using **Ubuntu**, ensure that the program has execution permissions by running the following command:  
+If you are using **Linux** or **macOS**, ensure that the executable has execution permissions:
 ```bash
 chmod +x ./GreedyMini
 ```
 
-To ensure that the compiled Linux binaries do not depend on newer GLIBC or libstdc++ symbols (e.g., `GLIBC_2.38`, `GLIBCXX_3.4.31`), we build on Ubuntu 20.04. This ensures that our released executables can run on older Linux distributions without encountering linker errors about missing GLIBC/GLIBCXX versions.
+On **Windows**, because the precompiled binaries are unsigned, Windows SmartScreen may display a warning (*"Windows protected your PC"*). Click **"More info"** and select **"Run anyway"**.
 
-If your system is significantly older (e.g., it has GLIBC < 2.31), you may still need to build from source (**[Compiling GreedyMini Manually](#compiling-greedymini-manually)**). Alternatively, you can run in a newer environment such as Docker or a more up-to-date Linux distribution.
+---
 
+## Interactive Menu Mode
 
-## Usage
+If you launch `GreedyMini` with no arguments (or pass `menu`), it opens a guided, interactive terminal menu:
 
-### GM-expected: Generating Minimizers For Expected Density
+```bash
+./GreedyMini
+# or
+./GreedyMini menu
+```
+
+The interactive menu lets you easily configure settings, browse available orders, create minimizers, run Swapper with multiple candidates, extend $k$, measure densities, and export files without remembering CLI flags.
+
+---
+
+## Usage (CLI Commands)
+
+GreedyMini supports both modern subcommand syntax (`create`, `improve`, `measure`, `extend_k`, `export`) and legacy flag syntax (`-mode expected`, `-mode improve`, etc.).
+
+### GM-create: Generating Minimizers (GreedyE / GreedyCan)
 
 To generate a minimizer with low expected density, run:
 
 ```bash
+./GreedyMini create -w {w} -k {k} [options]
+# Or legacy:
 ./GreedyMini -mode expected -w {w} -k {k}
 ```
 
 Where:
+- `-w, --w`: The window size $w$.
+- `-k, --k`: The $k$-mer size $k$.
 
-- `{w}`: The window size.
-- `{k}`: The k-mer size.
+#### Key Parameters
 
-An example run would be:
+- `--canonical, -can`: Enable **canonical minimizer mode** ($rank(x) = \min(rank(x), rank(revcomp(x)))$).
+- `-r, --runs, --greedyE_runs`: Number of GreedyE / GreedyCan randomized runs (default: `4096`).
+- `-o, --output`: Destination path for the generated order (default: `output/minimizers/w{w}_k{k}.gm`).
+- `--top_orders, --top_k`: Number of top candidate orders to save (default: `1`).
+- `--time, --swapper_time`: Swapper optimization time in minutes to immediately polish the generated order (default: `0`).
+- `--attempts`: Swapper restarts/climbs per candidate order (default: `1`).
+- `-j, --threads, --n_cores`: Number of CPU worker threads (default: all available hardware threads).
+- `--min_alpha`: Minimum $\alpha$ value (default: `0.939088`).
+- `--max_alpha`: Maximum $\alpha$ value (default: `0.999590`).
+- `--report_interval`: Interval in seconds for reporting the best density found so far (default: `5.0`).
+
+Example:
+```bash
+./GreedyMini create -w 16 -k 6 --runs 4096 --canonical -o output/minimizers/w16_k6_can.gm
 ```
-./GreedyMini -mode expected -w 5 -k 4
-```
-
-#### Additional Parameters
-
-- `-greedyE_runs`: Number of runs of GreedyE (default: `4096`)
-- `-n_cores`: Number of CPU cores to use (default: half the total available threads due to hyper-threading)
-- `-min_alpha`: Minimum alpha value (default: `0.939088`)
-- `-max_alpha`: Maximum alpha value (default: `0.999590`)
-- `-max_swapper_time_minutes`: Maximum SwapDFS time in minutes
 
 ---
 
-### GM-particular: Generating Minimizers For Particular Density
+### GM-improve: Improving Minimizers via Swapper
 
-#### Sequence format
-
-`GreedyMini` expects a `.fasta` file containing exactly one sequence.
-
-#### Running
-
-Use the following command to generate minimizers with particular density:
+To optimize an existing minimizer order (or adapt an order created for a smaller $w$ to a larger target $W$):
 
 ```bash
-./GreedyMini -mode particular -w {w} -k {k} -path {path} -name {name}
+./GreedyMini improve -i {path} -w {w} --time {minutes} [options]
+# Or legacy:
+./GreedyMini -mode improve -path {path} -w {w} -max_swapper_time_minutes {minutes}
 ```
 
 Where:
+- `-i, --input, -path`: Path to an existing minimizer (`*.gm`, `*.bin`). $k$ is automatically inferred from the file.
+- `-w, --w`: Target window size $W$ for swapping.
+- `--time, --swapper_time, -max_swapper_time_minutes`: Total Swapper time in minutes.
+- `-o, --output`: Path to save the improved order.
+- `--canonical, -can`: Enable canonical swapping mode.
+- `-j, --threads`: Worker threads for parallel ascent walks.
 
-- `{w}`: The window size.
-- `{k}`: The k-mer size.
-- `{path}`: a path to the `fasta` file containing the sequence.
-- `{name}`: The name for the folder of the generated minimizer.
+Swapper automatically benchmarks both SwapDP and SwapDFS for 1 second, selects the faster algorithm for the specified parameters, and executes with batched iterations.
 
-An example run would be:
+Example:
+```bash
+./GreedyMini improve -i output/minimizers/w10_k8.gm -w 15 --time 2.0 -o output/minimizers/w10_k8_improved_w15.gm
 ```
-./GreedyMini -mode particular -w 5 -k 4 -path chr_x_1m.fasta -name 1M
-```
-#### Additional Parameters
-
-- `-greedyP_runs`: Number of runs of GreedyP (default: `4096`)
-- `-n_cores`: Number of CPU cores to use (default: half the total available threads due to hyper-threading)
-- `-min_alpha`: Minimum alpha value (default: `0.939088`)
-- `-max_alpha`: Maximum alpha value (default: `0.999590`)
 
 ---
 
-### GM-improve: Generating Minimizers for Large W
-To generate a minimizer for large w (from a previous starting point), or to improve an existing minimizer, run:
+### GM-measure: Measuring Density
+
+To measure the expected binary density and DNA upper bound of a minimizer order:
 
 ```bash
-./GreedyMini -mode improve -path {path} -w {w} -k {k} -max_swapper_time_minutes {max_swapper_time_minutes}
+./GreedyMini measure -i {path} -w {w} [options]
 ```
 
 Where:
-- `{path}`: A path to a GreedyMini minimizer ('*.gm').
-- `{w}`: The window size for the output minimizer (Not necessarily the w for which it was originally created for)
-- `{k}`: The k-mer size.
-- `-max_swapper_time_minutes`: Maximum SwapDP time in minutes
+- `-i, --input`: Path to the minimizer file. ($k$ is inferred from file size).
+- `-w, --w`: Window size $w$ to evaluate (or `--w_max` to evaluate all $w \in [1, w_{max}]$).
+- `-T, --timeout`: Time limit in seconds for exact calculation (default: `10.0` s).
+- `--fasta <file>`: (Optional) Measure empirical density directly across a FASTA sequence using a sliding window.
 
-An example run would be:
+When measuring density without a FASTA sequence, GreedyMini runs exact calculation (DFS and DP) concurrently with an LFSR sequence simulation. If exact calculation finishes within the timeout, the exact density is reported; otherwise, the LFSR simulation estimate is returned.
+
+Example:
 ```bash
-./GreedyMini -mode improve -path output/minimizers/w5_k4.gm -w 30 -k 4 -max_swapper_time_minutes 5
+./GreedyMini measure -i output/minimizers/w16_k6.gm -w 16 -T 10
 ```
-#### Additional Parameters
-
-- `-n_cores`: Number of CPU cores to use (default: half the total available threads due to hyper-threading)
 
 ---
 
-### GM-k: Generating Minimizers for Large K
+### GM-k: Generating Minimizers for Large K (k-Extension)
 
-To generate a minimizer for large k (from a previous starting point), run:
+To extend an existing minimizer order step-by-step from $k$ to $k_{extended}$:
 
 ```bash
-./GreedyMini -mode extend_k -path {path} -w {w} -k {k} -k_extended {k_extended} -max_swapper_time_minutes {max_swapper_time_minutes}
+./GreedyMini extend_k -i {path} -w {w} --k_extended {k_extended} --time {minutes_per_step} [options]
+# Or legacy:
+./GreedyMini -mode extend_k -path {path} -w {w} -k_extended {k_extended} -max_swapper_time_minutes {minutes}
 ```
 
 Where:
-- `{path}`: A path to a GreedyMini minimizer ('*.gm').
-- `{w}`: The window size.
-- `{k}`: The k-mer size of the original minimizer.
-- `{k_extended}`: The k-mer size of the output minimizer.
-- `-max_swapper_time_minutes`: Maximum SwapDFS time in minutes - per each increase in k
+- `-i, --input, -path`: Path to an existing minimizer order.
+- `-w, --w`: Window size $w$.
+- `--k_extended`: Target $k$-mer size (e.g. extending from $k=4$ to $k=8$).
+- `--time`: Swapper time allocated for each intermediate extension step.
+- `--canonical, -can`: Canonical extension (extends by $+2$ steps: $k \to k+2 \to \dots$).
 
-An example run would be:
+Example:
 ```bash
-./GreedyMini -mode extend_k -path output/minimizers/w5_k4.gm -w 5 -k 4 -k_extended 8 -max_swapper_time_minutes 5
+./GreedyMini extend_k -i output/minimizers/w5_k4.gm -w 5 --k_extended 8 --time 1.0 -o output/minimizers/w5_k8.gm
 ```
 
-#### Additional Parameters
-
-- `-n_cores`: Number of CPU cores to use (default: half the total available threads due to hyper-threading)
-
+---
 
 ## Accessing the Minimizers
 
-Generated minimizers will appear inside the `output/minimizers` folder. For particular density minimizers, they will appear in a subfolder with the selected name.
+Generated minimizers are stored by default in `output/minimizers/`.
 
 ### Exporting the Minimizers
 
-To export the minimizers to a `.csv` or `.txt` format, run:
+To convert a minimizer order between formats:
 
 ```bash
-./GreedyMini -mode export -path {path} -output_format {output_format}
+./GreedyMini export -i {path} --format {format} [options]
 ```
 
 Where:
-- `{path}`: A path to a GreedyMini minimizer ('*.gm').
-- `-output_format`: Either 'csv' or 'txt'.
+- `-i, --input, -path`: Path to an existing minimizer (`*.gm`, `*.bin`, `*.txt`, `*.csv`).
+- `--format, -output_format`: Target format: `gm`, `bin`, `txt`, or `csv`.
+- `-o, --output`: (Optional) Output filename.
 
-An example run would be:
+Example:
 ```bash
-./GreedyMini -mode export -path output/minimizers/w5_k4.gm -output_format txt
+./GreedyMini export -i output/minimizers/w10_k8.gm --format csv -o output/minimizers/w10_k8.csv
 ```
 
 ---
 
-### Loading the Minimizers to Memory
+### Loading and Ranking Minimizers
 
-We provide the Python notebook `load_order.ipynb` alongside the best minimizer orders from the paper, both located in the folder `minimizer loading example`. The notebook showcases how to load a minimizer to memory and print the rank of each k-mer. For C++, we recommend looking at the functions `load_order()` and `load_vector_from_file()` located in `code/tools.cpp`.
+Binary minimizer files (`.gm` / `.bin`) store a 64-bit unsigned integer count ($N = 4^k$) followed by $N$ 64-bit unsigned integer ranks in little-endian order.
 
+Complete runnable scripts tested on a 1M bp pre-encoded DNA sequence (`random_1m.seq`, where $A=0, C=1, G=2, T=3$) are provided in [`minimizer loading example`](minimizer%20loading%20example):
 
-## Miscellaneous
+- **Standard Minimizers**:
+  Each $k$-mer's rank is calculated using the GreedyMini order on the high bits (`bit0 = base >> 1`) and a lexicographical tie-breaker on the low bits (`bit1 = base & 1`):
+  ```
+  rank = (order[odd_bits] << k) | even_bits
+  ```
+  - Python: [`minimizer_standard.py`](minimizer%20loading%20example/minimizer_standard.py)
+  - C++: [`minimizer_standard.cpp`](minimizer%20loading%20example/minimizer_standard.cpp)
+  - C: [`minimizer_standard.c`](minimizer%20loading%20example/minimizer_standard.c)
+  - Rust: [`minimizer_standard.rs`](minimizer%20loading%20example/minimizer_standard.rs)
 
-### Compiling GreedyMini Manually
+- **Canonical Minimizers**:
+  Because canonical GreedyMini orders are already strand-symmetric on the high bits, only forward high bits (`odd_bits`) are tracked. For low bits, the minimum between forward and reverse complement is taken:
+  ```
+  rank = (order[odd_bits] << k) | min(even_fwd, even_rc)
+  ```
+  - Python: [`minimizer_canonical.py`](minimizer%20loading%20example/minimizer_canonical.py)
+  - C++: [`minimizer_canonical.cpp`](minimizer%20loading%20example/minimizer_canonical.cpp)
+  - C: [`minimizer_canonical.c`](minimizer%20loading%20example/minimizer_canonical.c)
+  - Rust: [`minimizer_canonical.rs`](minimizer%20loading%20example/minimizer_canonical.rs)
 
-If you prefer to compile the project from source, follow the steps below.
-
-#### Step 1: Check for a Compiler
-
-Verify that you have a suitable C++ compiler installed:
-
-```bash
-g++ --version
-```
-
-You should see output similar to:
-
-```
-g++ (GCC) 10.2.0
-```
-
-If you don't have `g++` or it's outdated, you may need to use `clang++` or install a newer version locally.
-
-#### Step 2: Install Boost Locally
-
-Download and extract the Boost headers:
-
-```bash
-cd ~
-wget https://boostorg.jfrog.io/artifactory/main/release/1.82.0/source/boost_1_82_0.tar.gz
-tar -xzf boost_1_82_0.tar.gz
-```
-
-This will create a `boost_1_82_0` directory in your home directory.
-
-#### Step 3: Compile the Project
-
-Navigate to the `GreedyMini` directory and compile the project:
-
-```bash
-cd ~/GreedyMini
-g++ -std=c++20 -O3 -march=native -I ~/boost_1_82_0 *.cpp -o GreedyMini
-```
+For precalculated orders of other $(w, k)$ pairs, see the [Minimizers repository](https://github.com/OrensteinLab/Minimizers).
 
 ---
 
-### Running Paper Tests
+## Changelog
+See [CHANGELOG.md](CHANGELOG.md) for detailed release notes, performance benchmarks, feature additions (including canonical minimizer support), and architectural changes.
 
-We ran our test on the first 1M nucleotides of chromosome X from [Genome assembly T2T-CHM13v2.0](https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_009914755.1/). To do that we used the python notebook `shorten_fasta.ipynb` which is located in `various scripts/preprocessing chr x/`. We then put the resulting `.fasta` file in the same directory as the `GreedyMini` executable.
+## Citation
 
-Execute the following command to run most of the tests from the paper:
-
-```bash
-./GreedyMini -mode tests
+If you use GreedyMini in your research, please cite:
+```bibtex
+@article{golan2025greedymini,
+    author = {Golan, Shay and Tziony, Ido and Kraus, Matan and Orenstein, Yaron and Shur, Arseny M.},
+    title = "{GreedyMini: generating low-density DNA minimizers}",
+    journal = {Bioinformatics},
+    volume = {41},
+    number = {Supplement_1},
+    pages = {i275--i284},
+    year = {2025},
+    month = {07},
+    doi = {10.1093/bioinformatics/btaf251},
+    url = {https://doi.org/10.1093/bioinformatics/btaf251}
+}
 ```
 
-
+---
 
 ## Contact
-In case of issues with GreedyMini, you may contact us at tziony.i@gmail.com.
+In case of questions or issues with GreedyMini, you may contact us at `tziony.i@gmail.com`.

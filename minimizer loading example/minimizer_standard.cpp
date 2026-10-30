@@ -1,0 +1,41 @@
+#include <fstream>
+#include <vector>
+#include <cstdint>
+
+int main() {
+    // Load standard GreedyMini order
+    std::ifstream order_file("example_order_w10_k11.gm", std::ios::binary);
+    uint64_t size = 0;
+    order_file.read(reinterpret_cast<char*>(&size), sizeof(size));
+    std::vector<uint64_t> order(size);
+    order_file.read(reinterpret_cast<char*>(order.data()), size * sizeof(uint64_t));
+
+    uint32_t k = 0;
+    while ((1ULL << k) < size) k++;
+    uint64_t mask_k = (1ULL << k) - 1;
+
+    // Load pre-encoded sequence (0=A, 1=C, 2=G, 3=T)
+    std::ifstream seq_file("random_1m.seq", std::ios::binary | std::ios::ate);
+    std::streamsize seq_len = seq_file.tellg();
+    seq_file.seekg(0, std::ios::beg);
+    std::vector<uint8_t> seq(seq_len);
+    seq_file.read(reinterpret_cast<char*>(seq.data()), seq_len);
+
+    uint64_t odd_bits = 0, even_bits = 0;
+
+    // Prime first k - 1 bases
+    for (size_t i = 0; i < k - 1; ++i) {
+        odd_bits = (odd_bits << 1) | (seq[i] >> 1);
+        even_bits = (even_bits << 1) | (seq[i] & 1);
+    }
+
+    // Stream remaining bases
+    for (size_t i = k - 1; i < seq.size(); ++i) {
+        odd_bits = ((odd_bits << 1) | (seq[i] >> 1)) & mask_k;
+        even_bits = ((even_bits << 1) | (seq[i] & 1)) & mask_k;
+
+        uint64_t rank = (order[odd_bits] << k) | even_bits;
+        // Use this rank to calculate minimizers, build an index, etc.
+    }
+    return 0;
+}

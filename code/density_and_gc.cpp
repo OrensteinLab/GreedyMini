@@ -3,26 +3,95 @@
 #include <iostream>
 #include <chrono>
 #include <bitset>
-#include <vector>
 #include <string>
-#include <iostream>
 #include <random>
+#include <numeric>
+#include <algorithm>
 #include <boost/multiprecision/cpp_int.hpp>
+#include <boost/multiprecision/cpp_dec_float.hpp>
+
 #include "tools.h"
 #include "density_and_gc.h"
-#include "window_types_manager.h"
-#include <boost/multiprecision/cpp_dec_float.hpp>
-#include <sstream>  // Include this for istringstream
-#include <iostream>
-#include <fstream>
-#include "functions.h"
-#include "config.h"
+#include "canonical.h"
+
+#include <thread>
+#include <atomic>
 
 using namespace boost::multiprecision;
 
-// FUNCTIONS FOR CALCULATING DEWSITY FOR BINARY - NORMAL
+// ============================================================================
+// Binary Expected Density - DFS
+// ============================================================================
+
+static uint64_t gc_dfs_pref_is_not_min_cancellable(uint32_t w, uint64_t n_kmers_mask, const std::vector<uint64_t>& order,
+                                                   uint64_t kmer, uint64_t minorder, uint32_t lev, const std::atomic<bool>& stop_flag) {
+    if ((lev & 7) == 0 && stop_flag.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    if (lev == w) {
+        return order[kmer] < minorder;
+    }
+    else {
+        uint64_t nextkm = (kmer << 1) & n_kmers_mask;
+        if (order[kmer] >= minorder) {
+            return gc_dfs_pref_is_not_min_cancellable(w, n_kmers_mask, order, nextkm, minorder, lev + 1, stop_flag) +
+                gc_dfs_pref_is_not_min_cancellable(w, n_kmers_mask, order, nextkm + 1, minorder, lev + 1, stop_flag);
+        }
+        else {
+            return gc_dfs_pref_is_not_min_cancellable(w, n_kmers_mask, order, nextkm, order[kmer], lev + 1, stop_flag) +
+                gc_dfs_pref_is_not_min_cancellable(w, n_kmers_mask, order, nextkm + 1, order[kmer], lev + 1, stop_flag);
+        }
+    }
+}
+
+static uint64_t gc_dfs_prev_could_be_min_cancellable(uint32_t w, uint64_t n_kmers_mask, const std::vector<uint64_t>& order,
+                                                    uint64_t kmer, uint64_t minorder, uint32_t lev, const std::atomic<bool>& stop_flag) {
+    if ((lev & 7) == 0 && stop_flag.load(std::memory_order_relaxed)) {
+        return 0;
+    }
+    if (lev == w) {
+        return 1;
+    }
+    else {
+        uint64_t nextkm = (kmer << 1) & n_kmers_mask;
+        if (order[kmer] >= minorder) {
+            return gc_dfs_prev_could_be_min_cancellable(w, n_kmers_mask, order, nextkm, minorder, lev + 1, stop_flag) +
+                gc_dfs_prev_could_be_min_cancellable(w, n_kmers_mask, order, nextkm + 1, minorder, lev + 1, stop_flag);
+        }
+        else {
+            return gc_dfs_pref_is_not_min_cancellable(w, n_kmers_mask, order, nextkm, order[kmer], lev + 1, stop_flag) +
+                gc_dfs_pref_is_not_min_cancellable(w, n_kmers_mask, order, nextkm + 1, order[kmer], lev + 1, stop_flag);
+        }
+    }
+}
+
+static uint64_t prob_gc_dfs_cancellable(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>& stop_flag) {
+    uint64_t total = 0;
+    uint64_t n_kmers = 1ULL << k;
+    uint64_t n_kmers_mask = n_kmers - 1;
+
+    for (uint64_t pref = 0; pref < n_kmers; ++pref) {
+        if (stop_flag.load(std::memory_order_relaxed)) {
+            return 0;
+        }
+        uint64_t nextkmer = (pref << 1) & n_kmers_mask;
+        total += gc_dfs_prev_could_be_min_cancellable(w, n_kmers_mask, order, nextkmer, order[pref], 1, stop_flag) +
+                 gc_dfs_prev_could_be_min_cancellable(w, n_kmers_mask, order, nextkmer + 1, order[pref], 1, stop_flag);
+    }
+
+    return total;
+}
+
+template <typename IntType>
+static IntType dp_gc_compute(uint32_t target_w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>& stop_flag,
+                             double max_time_seconds = 0.0, bool* timed_out = nullptr);
 
 uint64_t prob_gc(uint32_t w, uint32_t k, const std::vector<uint64_t>& order) {
+    if (w + k > 62) {
+        std::atomic<bool> dummy{false};
+        auto big = dp_gc_compute<boost::multiprecision::cpp_int>(w, k, order, dummy);
+        return static_cast<uint64_t>(big);
+    }
     uint64_t total = 0;
     uint64_t n_kmers = 1ULL << k;
     uint64_t n_kmers_mask = n_kmers - 1;
@@ -34,6 +103,16 @@ uint64_t prob_gc(uint32_t w, uint32_t k, const std::vector<uint64_t>& order) {
     }
 
     return total;
+}
+
+boost::multiprecision::cpp_int compute_gc_count(uint32_t w, uint32_t k, const std::vector<uint64_t>& order) {
+    if (w + k > 62) {
+        std::atomic<bool> dummy{false};
+        return dp_gc_compute<boost::multiprecision::cpp_int>(w, k, order, dummy);
+    } else {
+        auto race = prob_gc_race(w, k, order);
+        return race.gc_count;
+    }
 }
 
 uint64_t gc_dfs(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, uint64_t kmer, uint64_t minorder, uint32_t lev) {
@@ -77,14 +156,15 @@ uint64_t gc_dfs_pref_is_not_min(uint32_t w, uint64_t n_kmers_mask, const std::ve
 }
 
 double density_expected_binary(uint32_t w, uint32_t k, const std::vector<uint64_t>& order) {
-	uint64_t total = prob_gc(w, k, order);
-	double density = calc_density(total, k, w);
-	return density;
+    uint64_t total = prob_gc(w, k, order);
+    return calc_density(total, k, w);
 }
 
-// FUNCTIONS FOR CALCULATING DENSITY FOR BINARY - WIDE
+// ============================================================================
+// Binary Expected Density - Wide Range Dynamic Programming (w = 1..maxw)
+// ============================================================================
 
-std::unordered_map<uint32_t, boost::multiprecision::cpp_int> wide_gc(uint32_t maxw, uint32_t k, const std::vector<uint64_t>& order, bool verbose) {
+std::unordered_map<uint32_t, boost::multiprecision::cpp_int> wide_gc(uint32_t maxw, uint32_t k, const std::vector<uint64_t>& order, bool verbose, double max_time_seconds, bool* timed_out) {
     uint64_t n_kmers = 1ULL << k;
     std::unordered_map<uint32_t, boost::multiprecision::cpp_int> answers_per_w;
 
@@ -92,11 +172,8 @@ std::unordered_map<uint32_t, boost::multiprecision::cpp_int> wide_gc(uint32_t ma
     std::vector<uint64_t> adjusted_order(order.size());
     std::transform(order.begin(), order.end(), adjusted_order.begin(), [size](uint64_t i) { return i < size ? i : size; });
 
-    // prefix gc count for each prefix, whereas the minimum order in the entire window is a specified value
     std::vector<std::vector<boost::multiprecision::cpp_int>> prefix_gc_count_0(n_kmers, std::vector<boost::multiprecision::cpp_int>(size + 1, 0));
-    // not gc count for each prefix, whereas the minimum order in the entire window is a specified value
     std::vector<std::vector<boost::multiprecision::cpp_int>> not_gc_count_0(n_kmers, std::vector<boost::multiprecision::cpp_int>(size + 1, 0));
-    // suffix gc count for each suffix
     std::vector<boost::multiprecision::cpp_int> suffix_gc_count_0(n_kmers, 0);
 
     for (uint64_t suffix = 0; suffix < n_kmers; ++suffix) {
@@ -107,7 +184,16 @@ std::unordered_map<uint32_t, boost::multiprecision::cpp_int> wide_gc(uint32_t ma
     std::vector<std::vector<boost::multiprecision::cpp_int>> not_gc_count_1(n_kmers, std::vector<boost::multiprecision::cpp_int>(size + 1, 0));
     std::vector<boost::multiprecision::cpp_int> suffix_gc_count_1 = suffix_gc_count_0;
 
+    auto t_start = std::chrono::high_resolution_clock::now();
+
     for (uint32_t w = 0; w < maxw; ++w) {
+        if (max_time_seconds > 0.0 && (w & 7) == 0) {
+            auto t_cur = std::chrono::high_resolution_clock::now();
+            if (std::chrono::duration<double>(t_cur - t_start).count() > max_time_seconds) {
+                if (timed_out) *timed_out = true;
+                break;
+            }
+        }
         if (verbose) {
             std::cout << "Calculating for W = " << w + 1 << std::endl;
         }
@@ -159,27 +245,233 @@ std::unordered_map<uint32_t, boost::multiprecision::cpp_int> wide_gc(uint32_t ma
 }
 
 std::unordered_map<uint32_t, double> density_expected_binary_wide(uint32_t maxw, uint32_t k, const std::vector<uint64_t>& order, bool verbose) {
-	std::unordered_map<uint32_t, boost::multiprecision::cpp_int> answers_per_w = wide_gc(maxw, k, order, verbose);
-	std::unordered_map<uint32_t, double> densities_per_w;
+    std::unordered_map<uint32_t, boost::multiprecision::cpp_int> answers_per_w = wide_gc(maxw, k, order, verbose);
+    std::unordered_map<uint32_t, double> densities_per_w;
 
-	for (auto const& x : answers_per_w) {
-		double density = calc_density(x.second, k, x.first);
-		densities_per_w[x.first] = density;
-	}
+    for (auto const& x : answers_per_w) {
+        double density = calc_density(x.second, k, x.first);
+        densities_per_w[x.first] = density;
+    }
 
-	return densities_per_w;
+    return densities_per_w;
 }
 
-// FUNCTIONS FOR CALCULATING DENSITY FOR EXTENDED ORDERS
+// ============================================================================
+// Single Target W DP & Parallel Race (DFS vs DP)
+// ============================================================================
+
+template <typename IntType>
+static IntType dp_gc_compute(uint32_t target_w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>& stop_flag,
+                             double max_time_seconds, bool* timed_out) {
+    if (target_w == 0) return 0;
+    uint64_t n_kmers = 1ULL << k;
+
+    uint64_t size = n_kmers - std::count(order.begin(), order.end(), n_kmers);
+    std::vector<uint64_t> adjusted_order(order.size());
+    std::transform(order.begin(), order.end(), adjusted_order.begin(), [size](uint64_t i) { return i < size ? i : size; });
+
+    std::vector<std::vector<IntType>> prefix_gc_count_0(n_kmers, std::vector<IntType>(size + 1, 0));
+    std::vector<std::vector<IntType>> not_gc_count_0(n_kmers, std::vector<IntType>(size + 1, 0));
+    std::vector<IntType> suffix_gc_count_0(n_kmers, 0);
+
+    for (uint64_t suffix = 0; suffix < n_kmers; ++suffix) {
+        prefix_gc_count_0[suffix][adjusted_order[suffix]] = 1;
+    }
+
+    std::vector<std::vector<IntType>> prefix_gc_count_1(n_kmers, std::vector<IntType>(size + 1, 0));
+    std::vector<std::vector<IntType>> not_gc_count_1(n_kmers, std::vector<IntType>(size + 1, 0));
+    std::vector<IntType> suffix_gc_count_1 = suffix_gc_count_0;
+
+    auto t_start = std::chrono::high_resolution_clock::now();
+
+    for (uint32_t w = 0; w < target_w; ++w) {
+        if (stop_flag.load(std::memory_order_relaxed)) {
+            return 0;
+        }
+
+        if (max_time_seconds > 0.0 && (w & 7) == 0) {
+            auto t_cur = std::chrono::high_resolution_clock::now();
+            if (std::chrono::duration<double>(t_cur - t_start).count() > max_time_seconds) {
+                if (timed_out) *timed_out = true;
+                return 0;
+            }
+        }
+
+        for (uint64_t suffix = 0; suffix < n_kmers; ++suffix) {
+            suffix_gc_count_1[suffix] = 0;
+
+            uint64_t suff1 = suffix >> 1;
+            uint64_t suff2 = suff1 + (1ULL << (k - 1));
+
+            for (uint64_t min_order_in_window = 0; min_order_in_window <= adjusted_order[suffix]; ++min_order_in_window) {
+                prefix_gc_count_1[suffix][min_order_in_window] = prefix_gc_count_0[suff1][min_order_in_window] + prefix_gc_count_0[suff2][min_order_in_window];
+                not_gc_count_1[suffix][min_order_in_window] = not_gc_count_0[suff1][min_order_in_window] + not_gc_count_0[suff2][min_order_in_window];
+            }
+
+            for (uint64_t min_order_in_window = adjusted_order[suffix] + 1; min_order_in_window <= size; ++min_order_in_window) {
+                suffix_gc_count_1[suffix] += prefix_gc_count_0[suff1][min_order_in_window] + not_gc_count_0[suff1][min_order_in_window] +
+                    prefix_gc_count_0[suff2][min_order_in_window] + not_gc_count_0[suff2][min_order_in_window];
+                prefix_gc_count_1[suffix][min_order_in_window] = 0;
+                not_gc_count_1[suffix][min_order_in_window] = 0;
+            }
+
+            if (adjusted_order[suffix] < adjusted_order[suff1]) {
+                suffix_gc_count_1[suffix] += suffix_gc_count_0[suff1];
+            }
+            else {
+                not_gc_count_1[suffix][adjusted_order[suff1]] += suffix_gc_count_0[suff1];
+            }
+
+            if (adjusted_order[suffix] < adjusted_order[suff2]) {
+                suffix_gc_count_1[suffix] += suffix_gc_count_0[suff2];
+            }
+            else {
+                not_gc_count_1[suffix][adjusted_order[suff2]] += suffix_gc_count_0[suff2];
+            }
+        }
+
+        if (w == target_w - 1) {
+            IntType ans = std::accumulate(suffix_gc_count_1.begin(), suffix_gc_count_1.end(), IntType(0)) +
+                std::accumulate(prefix_gc_count_1.begin(), prefix_gc_count_1.end(), IntType(0),
+                    [](IntType sum, const std::vector<IntType>& vec) { return sum + std::accumulate(vec.begin(), vec.end(), IntType(0)); });
+            return ans;
+        }
+
+        std::swap(prefix_gc_count_0, prefix_gc_count_1);
+        std::swap(suffix_gc_count_0, suffix_gc_count_1);
+        std::swap(not_gc_count_0, not_gc_count_1);
+    }
+
+    return 0;
+}
+
+boost::multiprecision::cpp_int prob_gc_dp(uint32_t target_w, uint32_t k, const std::vector<uint64_t>& order, double max_time_seconds, bool* timed_out) {
+    std::atomic<bool> dummy{false};
+    if (k > 13) return 0;
+    try {
+        if (target_w + k <= 62) {
+            return dp_gc_compute<uint64_t>(target_w, k, order, dummy, max_time_seconds, timed_out);
+        } else {
+            return dp_gc_compute<boost::multiprecision::cpp_int>(target_w, k, order, dummy, max_time_seconds, timed_out);
+        }
+    }
+    catch (const std::bad_alloc&) {
+        return 0;
+    }
+}
+
+DensityRaceResult prob_gc_race(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, double max_time_seconds, const std::atomic<bool>* external_cancel) {
+    DensityRaceResult result;
+    if (w == 0 || order.empty()) {
+        result.winner = "none";
+        return result;
+    }
+
+    if (w + k > 62) {
+        // DFS tree depth is w, which requires 2^w work and overflows 64-bit integer.
+        // As requested: Only use wide_gc (DP with cpp_int) when w + k > 62, with max calculation time.
+        bool timed_out = false;
+        auto t_start = std::chrono::high_resolution_clock::now();
+        std::atomic<bool> dummy{false};
+        const std::atomic<bool>& cancel_ref = external_cancel ? *external_cancel : dummy;
+        auto big_val = dp_gc_compute<boost::multiprecision::cpp_int>(w, k, order, cancel_ref, max_time_seconds, &timed_out);
+        auto t_now = std::chrono::high_resolution_clock::now();
+        result.elapsed_seconds = std::chrono::duration<double>(t_now - t_start).count();
+        if (timed_out || (external_cancel && external_cancel->load(std::memory_order_relaxed))) {
+            result.winner = "Timeout";
+            result.timed_out = true;
+            result.gc_count = 0;
+        } else {
+            result.winner = "DP (wide_gc)";
+            result.gc_count = big_val;
+        }
+        return result;
+    }
+
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> winner_claimed{false};
+    auto t_start = std::chrono::high_resolution_clock::now();
+
+    std::thread dfs_thread([&]() {
+        uint64_t val = prob_gc_dfs_cancellable(w, k, order, stop_flag);
+        if (!stop_flag.load(std::memory_order_relaxed) && val > 0) {
+            bool expected = false;
+            if (winner_claimed.compare_exchange_strong(expected, true)) {
+                stop_flag.store(true, std::memory_order_relaxed);
+                auto t_now = std::chrono::high_resolution_clock::now();
+                result.gc_count = val;
+                result.winner = "DFS";
+                result.elapsed_seconds = std::chrono::duration<double>(t_now - t_start).count();
+            }
+        }
+    });
+
+    std::thread dp_thread([&]() {
+        uint64_t val = 0;
+        try {
+            if (k <= 13) {
+                val = dp_gc_compute<uint64_t>(w, k, order, stop_flag);
+            }
+        }
+        catch (const std::bad_alloc&) {
+            val = 0;
+        }
+
+        if (!stop_flag.load(std::memory_order_relaxed) && val > 0) {
+            bool expected = false;
+            if (winner_claimed.compare_exchange_strong(expected, true)) {
+                stop_flag.store(true, std::memory_order_relaxed);
+                auto t_now = std::chrono::high_resolution_clock::now();
+                result.gc_count = val;
+                result.winner = "DP";
+                result.elapsed_seconds = std::chrono::duration<double>(t_now - t_start).count();
+            }
+        }
+    });
+
+    while (!winner_claimed.load(std::memory_order_acquire)) {
+        if (external_cancel && external_cancel->load(std::memory_order_relaxed)) {
+            stop_flag.store(true, std::memory_order_relaxed);
+            result.timed_out = true;
+            result.winner = "Timeout";
+            break;
+        }
+        if (max_time_seconds > 0.0) {
+            auto now = std::chrono::high_resolution_clock::now();
+            double el = std::chrono::duration<double>(now - t_start).count();
+            if (el >= max_time_seconds) {
+                stop_flag.store(true, std::memory_order_relaxed);
+                result.timed_out = true;
+                result.winner = "Timeout";
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    dfs_thread.join();
+    dp_thread.join();
+
+    if (result.winner.empty() && !result.timed_out) {
+        result.winner = "DFS";
+        result.gc_count = prob_gc(w, k, order);
+        auto t_now = std::chrono::high_resolution_clock::now();
+        result.elapsed_seconds = std::chrono::duration<double>(t_now - t_start).count();
+    }
+
+    return result;
+}
+
+// ============================================================================
+// Extended K-mer Order Density
+// ============================================================================
 
 uint64_t get_extended_order(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, uint32_t extended_k, uint64_t extended_kmer) {
     uint64_t first_k_bits = extended_kmer & ((1ULL << k) - 1);
     uint64_t last_bits = extended_kmer >> k;
     uint64_t order_of_first_k_bits = order[first_k_bits];
-    uint64_t diff_in_k = extended_k - order_of_first_k_bits;
-    // shift order_of_first_k_bits by k
     uint64_t order_of_first_k_bits_shifted = order_of_first_k_bits << k;
-    // add last_bits to order_of_first_k_bits_shifted
     uint64_t new_order = order_of_first_k_bits_shifted + last_bits;
     return new_order;
 }
@@ -225,12 +517,14 @@ uint64_t gc_dfs_extend_k_prev_could_be_min(uint32_t w, uint32_t k, uint64_t n_ex
 }
 
 uint64_t gc_dfs_extend_k_pref_is_not_min(uint32_t w, uint32_t k, uint64_t n_extended_kmers_mask, const std::vector<uint64_t>& order, uint64_t kmer, uint64_t minorder, uint32_t lev, uint32_t extended_k) {
-    uint64_t order_kmer = get_extended_order(w, k, order, extended_k, kmer);
     if (lev == w) {
+        uint64_t order_kmer = get_extended_order(w, k, order, extended_k, kmer);
         return order_kmer < minorder;
     }
     else {
+        uint64_t order_kmer = get_extended_order(w, k, order, extended_k, kmer);
         uint64_t nextkm = (kmer << 1) & n_extended_kmers_mask;
+
         if (order_kmer >= minorder) {
             return gc_dfs_extend_k_pref_is_not_min(w, k, n_extended_kmers_mask, order, nextkm, minorder, lev + 1, extended_k) +
                 gc_dfs_extend_k_pref_is_not_min(w, k, n_extended_kmers_mask, order, nextkm + 1, minorder, lev + 1, extended_k);
@@ -243,548 +537,310 @@ uint64_t gc_dfs_extend_k_pref_is_not_min(uint32_t w, uint32_t k, uint64_t n_exte
 }
 
 double density_expected_binary_extend_k(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, uint32_t extended_k) {
-	uint64_t total = prob_gc_extend_k(w, k, order, extended_k);
-	double density = calc_density(total, w, extended_k);
-	return density;
+    uint64_t total = prob_gc_extend_k(w, k, order, extended_k);
+    return calc_density(total, extended_k, w);
 }
 
-// FUCNTIONS FOR EXPECTED DENSITY ON DNA - NORMAL
+// ============================================================================
+// LFSR Streaming Minimizer Simulation & Parallel Race
+// ============================================================================
 
-std::tuple<std::vector<uint64_t>, std::vector<uint64_t>, std::vector<uint64_t>> get_gc_ruiners(uint32_t w, uint32_t k) {
-    int count_checked = 100000000;
-    uint64_t total_sequences = 1ULL << (w + k);
+struct DequeNode {
+    uint64_t rank;
+    uint64_t pos;
+};
 
+LFSRDensityResult simulate_lfsr_density(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>& stop_flag, uint64_t seed, bool canonical) {
+    LFSRDensityResult result;
+    if (w == 0 || order.empty() || k == 0) return result;
 
-    // Initialize vectors to store the results
-    std::vector<uint64_t> prefix_ruiners(total_sequences, 0);
-    std::vector<uint64_t> suffix_ruiners(total_sequences, 0);
-    std::vector<uint64_t> both_ruiners(total_sequences, 0);
+    auto t_start = std::chrono::high_resolution_clock::now();
+    uint64_t lfsr_state = (seed == 0 ? 0x123456789ABCDEF1ULL : seed) & 0x7FFFFFFFFFFFFFFFULL;
+    if (lfsr_state == 0) lfsr_state = 0x123456789ABCDEF1ULL;
 
-    if (total_sequences <= count_checked) {
-        // If 2^(w+k) <= 100,000,000, use all possible binary sequences of length w+k
-        for (uint64_t sequence = 0; sequence < total_sequences; ++sequence) {
-            uint64_t prefix_ruined_indices = 0;
-            uint64_t suffix_ruined_indices = 0;
+    uint64_t mask_k = (1ULL << k) - 1;
+    uint64_t kmer = 0;
 
-            // Extract the first and last kmers
-            uint64_t first_kmer = sequence >> w;
-            uint64_t last_kmer = sequence & ((1ULL << k) - 1);
-
-            // Iterate over each window position in the sequence starting from the second position and without the last position
-            for (uint32_t j = 1; j < w; ++j) {
-                uint64_t kmer_at_j = (sequence >> (w - j)) & ((1ULL << k) - 1);
-
-                // Compare kmer_at_j with first_kmer lexicographically
-                if (kmer_at_j < first_kmer) {
-                    prefix_ruined_indices |= (1ULL << j);
-                }
-                // Compare kmer_at_j with last_kmer lexicographically
-                if (kmer_at_j <= last_kmer) {
-                    suffix_ruined_indices |= (1ULL << j);
-                }
-            }
-
-            // Store results in respective vectors
-            prefix_ruiners[sequence] = prefix_ruined_indices;
-            suffix_ruiners[sequence] = suffix_ruined_indices;
-            // Both is the intersection of prefix and suffix
-            both_ruiners[sequence] = prefix_ruined_indices & suffix_ruined_indices;
-        }
-    }
-    else {
-        // Random number generator for creating random uint64_t sequences
-        std::random_device rd;
-        std::mt19937_64 gen(rd());
-        std::uniform_int_distribution<uint64_t> dis(0, total_sequences - 1);
-
-        // Create count_checked random uint64_t sequences
-        for (int i = 0; i < count_checked; ++i) {
-            uint64_t prefix_ruined_indices = 0;
-            uint64_t suffix_ruined_indices = 0;
-            uint64_t sequence = dis(gen);
-
-            // Extract the first kmer
-            uint64_t first_kmer = sequence >> w;
-            uint64_t last_kmer = sequence & ((1ULL << k) - 1);
-
-            // Iterate over each window position in the sequence starting from the second position and without the last position
-            for (uint32_t j = 1; j < w; ++j) {
-                uint64_t kmer_at_j = (sequence >> (w - j)) & ((1ULL << k) - 1);
-
-                // Compare kmer_at_j with first_kmer lexicographically
-                if (kmer_at_j < first_kmer) {
-                    prefix_ruined_indices |= (1ULL << j);
-                }
-                // Compare kmer_at_j with last_kmer lexicographically
-                if (kmer_at_j < last_kmer) {
-                    suffix_ruined_indices |= (1ULL << j);
-                }
-            }
-
-            // Store results in respective vectors
-            prefix_ruiners[i] = prefix_ruined_indices;
-            suffix_ruiners[i] = suffix_ruined_indices;
-            // Both is the intersection of prefix and suffix
-            both_ruiners[i] = prefix_ruined_indices & suffix_ruined_indices;
-        }
+    // Fill k - 1 initial bits into k-mer
+    for (uint32_t i = 0; i < k - 1; ++i) {
+        uint64_t bit = ((lfsr_state >> 62) ^ (lfsr_state >> 61)) & 1ULL;
+        lfsr_state = ((lfsr_state << 1) & 0x7FFFFFFFFFFFFFFFULL) | bit;
+        kmer = ((kmer << 1) & mask_k) | bit;
     }
 
-    // Return the tuple of vectors
-    return { prefix_ruiners, suffix_ruiners, both_ruiners };
-}
+    uint32_t cap = w + 8;
+    std::vector<DequeNode> q(cap);
+    uint32_t head = 0, tail = 0, count = 0;
 
-double get_proportion_gc_per_window_type(uint64_t w, uint64_t k, std::vector<uint64_t>& prefix_ruiners, std::vector<uint64_t>& suffix_ruiners, std::vector<uint64_t>& both_ruiners, uint64_t window_type) {
-    // check if window has 1's in first bit
-    bool has_first_bit = (window_type & 1) == 1;
-
-    // check if window has 1's in the w'th bit
-    bool has_last_bit = (window_type & (1ULL << (w))) == (1ULL << (w));
-
-    // print both bools
-    //std::cout << "First bit: " << has_first_bit << ", Last bit: " << has_last_bit << std::endl;
-
-
-    // if both bits are 1's:
-    if (has_first_bit && has_last_bit) {
-		uint64_t not_ruined_count = 0;
-        // go over all both_ruiners and add 1 if their bitwise AND is at least 1
-        for (uint64_t i = 0; i < both_ruiners.size(); ++i) {
-			if ((both_ruiners[i] & window_type) == 0) {
-                not_ruined_count += 1;
-			}
-		}
-        return static_cast<double>(not_ruined_count) / static_cast<double>(both_ruiners.size());
-	}
-	// if only the first bit is 1:
-    else if (has_first_bit) {
-        uint64_t not_ruined_count = 0;
-        // go over all prefix_ruiners and add 1 if their bitwise AND is at least 1
-        for (uint64_t i = 0; i < prefix_ruiners.size(); ++i) {
-            if ((prefix_ruiners[i] & window_type) == 0) {
-                not_ruined_count += 1;
+    auto push_back = [&](uint64_t r, uint64_t pos) {
+        while (count > 0) {
+            uint32_t last = (tail + cap - 1) % cap;
+            if (q[last].rank > r) {
+                tail = last;
+                count--;
+            } else {
+                break;
             }
         }
-        return static_cast<double>(not_ruined_count) / static_cast<double>(prefix_ruiners.size());
-    }
-    else {
-        uint64_t not_ruined_count = 0;
-		// go over all suffix_ruiners and add 1 if their bitwise AND is at least 1
-		for (uint64_t i = 0; i < suffix_ruiners.size(); ++i) {
-            if ((suffix_ruiners[i] & window_type) == 0) {
-                not_ruined_count += 1;
-			}
-		}
-		return static_cast<double>(not_ruined_count) / static_cast<double>(suffix_ruiners.size());
-	}
-}
+        q[tail] = { r, pos };
+        tail = (tail + 1) % cap;
+        count++;
+    };
 
-double get_special_case_expected_gc(uint32_t w, uint32_t k, WindowTypesManager window_types_manager) {
-    // generate prefix/suffix/both ruiners
-    auto [prefix_ruiners, suffix_ruiners, both_ruiners] = get_gc_ruiners(w, k);
-
-    double expected_gc = 0;
-
-    // go over all window types
-    for (auto const& x : window_types_manager.vector_counts) {
-		expected_gc += get_proportion_gc_per_window_type(w, k, prefix_ruiners, suffix_ruiners, both_ruiners, x.first) * x.second;
-	}
-    
-	return expected_gc;
-}
-
-uint64_t gc_dfs_dna(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, uint64_t kmer, uint64_t min_order, uint64_t min_indices, uint32_t lev, WindowTypesManager& window_types_manager, bool is_first_min, bool is_middle_min) {
-    uint64_t n_kmers = 1ULL << k;
-    uint64_t n_kmers_mask = n_kmers - 1;
-
-    
-    if (lev == w) {
-        bool is_last_min = false;
-        if (order[kmer] < min_order) {
-            return 1; // in case suffix gc
+    auto pop_expired = [&](uint64_t min_valid_pos) {
+        while (count > 0 && q[head].pos < min_valid_pos) {
+            head = (head + 1) % cap;
+            count--;
         }
-        else if (order[kmer] == min_order) {
-            min_indices += (1ULL << lev); // might be an interesting case
-            is_last_min = true;
-        }
+    };
 
-
-        if ((is_first_min || is_last_min)) {
-            // check if interesting case or not
-            if (is_middle_min) {
-                window_types_manager.add_vector(min_indices);
-                return 0;
-            }
-            else {
-                return 1; // suffix/prefix gc
-            }
-        }
-		else {
-			return 0;
-		}
-    }
-    else {
-
-        // Here if not on leaves
-        uint64_t next_kmer = (kmer << 1) & n_kmers_mask;
-
-        if (order[kmer] < min_order) {
-            min_indices = (1ULL << lev);
-            return gc_dfs_dna(w, k, order, next_kmer, order[kmer], min_indices, lev + 1, window_types_manager, false, true) +
-				gc_dfs_dna(w, k, order, next_kmer + 1, order[kmer], min_indices, lev + 1, window_types_manager, false, true);
-
-        }
-        else if (order[kmer] == min_order) {
-            min_indices += (1ULL << lev);
-            return gc_dfs_dna(w, k, order, next_kmer, min_order, min_indices, lev + 1, window_types_manager, is_first_min, true) +
-                gc_dfs_dna(w, k, order, next_kmer + 1, min_order, min_indices, lev + 1, window_types_manager, is_first_min, true);
-        }
-		else {
-			return gc_dfs_dna(w, k, order, next_kmer, min_order, min_indices, lev + 1, window_types_manager, is_first_min, is_middle_min) +
-				gc_dfs_dna(w, k, order, next_kmer + 1, min_order, min_indices, lev + 1, window_types_manager, is_first_min, is_middle_min);
-		}
-
+    uint64_t cur_pos = 0;
+    // Prime the sliding window with first w - 1 k-mers
+    for (uint32_t i = 0; i < w - 1; ++i) {
+        uint64_t bit = ((lfsr_state >> 62) ^ (lfsr_state >> 61)) & 1ULL;
+        lfsr_state = ((lfsr_state << 1) & 0x7FFFFFFFFFFFFFFFULL) | bit;
+        kmer = ((kmer << 1) & mask_k) | bit;
+        uint64_t r = order[kmer];
+        push_back(r, cur_pos++);
     }
 
-}
+    uint64_t total_windows = 0;
+    uint64_t minimizer_spots = 0;
+    uint64_t prev_min_pos = UINT64_MAX;
 
-uint64_t prob_gc_dna(uint32_t w, uint32_t k, const std::vector<uint64_t>& order) {
-    WindowTypesManager window_types_manager = WindowTypesManager();
-    uint64_t total = 0;
-    uint64_t n_kmers = 1ULL << k;
-    uint64_t n_kmers_mask = n_kmers - 1;
+    // Fast streaming loop
+    while (!stop_flag.load(std::memory_order_relaxed)) {
+        // Chunk of 65536 iterations between atomic flag checks for maximum throughput
+        for (uint32_t step = 0; step < 65536; ++step) {
+            uint64_t bit = ((lfsr_state >> 62) ^ (lfsr_state >> 61)) & 1ULL;
+            lfsr_state = ((lfsr_state << 1) & 0x7FFFFFFFFFFFFFFFULL) | bit;
+            kmer = ((kmer << 1) & mask_k) | bit;
+            uint64_t r = order[kmer];
 
-    for (uint64_t pref = 0; pref < n_kmers; ++pref) {
-        uint64_t next_kmer = (pref << 1) & n_kmers_mask;
-        total += gc_dfs_dna(w, k, order, next_kmer, order[pref],1, 1, window_types_manager, true, false) +
-            gc_dfs_dna(w, k, order, next_kmer + 1, order[pref], 1, 1, window_types_manager, true, false);
+            push_back(r, cur_pos);
+            pop_expired(cur_pos - w + 1);
+
+            uint64_t min_pos = q[head].pos;
+            if (prev_min_pos != UINT64_MAX && min_pos != prev_min_pos) {
+                minimizer_spots++;
+            }
+            prev_min_pos = min_pos;
+            total_windows++;
+            cur_pos++;
+        }
     }
 
-    // This counts number of game-changers that are gc regardless of 2nd order
-    total *= 1ULL << (w + k);
-
-    // This approximates/counts the number of gamechangers that might be gc/no based on 2nd order
-    double special_case_expected_gc = get_special_case_expected_gc(w, k, window_types_manager);
-    special_case_expected_gc *= 1ULL << (w + k);
-
-    // add to total
-    total += static_cast<uint64_t>(special_case_expected_gc);
-
-    return total;
+    auto t_end = std::chrono::high_resolution_clock::now();
+    result.elapsed_seconds = std::chrono::duration<double>(t_end - t_start).count();
+    result.total_windows = total_windows;
+    result.minimizer_spots = minimizer_spots;
+    if (total_windows > 0) {
+        result.density = static_cast<double>(minimizer_spots) / total_windows;
+        result.density_factor = (w + 1) * result.density;
+    }
+    return result;
 }
 
-double density_expected_dna(uint32_t w, uint32_t k, const std::vector<uint64_t>& order) {
-	uint64_t total = prob_gc_dna(w, k, order);
-	double density = calc_density(total, 2*w, 2 * k);
-	return density;
-}
+FullDensityMeasurementResult measure_density_parallel_race(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, double timeout_seconds) {
+    FullDensityMeasurementResult full_res;
+    if (w == 0 || order.empty() || k == 0) return full_res;
 
-// FUNCTIONS FOR EXPECTED DENSITY ON DNA - WIDE
+    auto rev_order = get_reversed_order(order);
 
-std::unordered_map<uint32_t, boost::multiprecision::cpp_int> dna_wide_gc(uint32_t maxw, uint32_t k, const std::vector<uint64_t>& order, bool verbose = false) {
-    uint64_t n_kmers = 1ULL << k;
-    std::unordered_map<uint32_t, boost::multiprecision::cpp_int> answers_per_w;
+    std::atomic<bool> pri_exact_done{false};
+    std::atomic<bool> rev_exact_done{false};
 
-    uint64_t size = n_kmers - std::count(order.begin(), order.end(), n_kmers);
-    std::vector<uint64_t> adjusted_order(order.size());
-    std::transform(order.begin(), order.end(), adjusted_order.begin(), [size](uint64_t i) { return i < size ? i : size; });
+    std::atomic<bool> cancel_exact{false};
+    std::atomic<bool> pri_lfsr_stop{false};
+    std::atomic<bool> rev_lfsr_stop{false};
 
-    // prefix gc count for each prefix, whereas the minimum order in the entire window is a specified value, the last value is the amount of time minimum order appears
-    // NOTE: number of occurrences is stored as -1 of it as we always ahve at least 1
-    std::vector<std::vector<std::vector<boost::multiprecision::cpp_int>>> prefix_gc_count_0(
-        n_kmers,
-        std::vector<std::vector<boost::multiprecision::cpp_int>>(size + 1, std::vector<boost::multiprecision::cpp_int>(maxw + k, 0))
-    );
-    // not gc count for each prefix, whereas the minimum order in the entire window is a specified value, the last value is the amount of time minimum order appears
-    std::vector<std::vector<std::vector<boost::multiprecision::cpp_int>>> not_gc_count_0(
-        n_kmers,
-        std::vector<std::vector<boost::multiprecision::cpp_int>>(size + 1, std::vector<boost::multiprecision::cpp_int>(maxw + k, 0))
-    );
-    // suffix gc count for each suffix, 2nd term is the amount of time minimum order appears 
-    // TODO: might need to check if now 2 elements are the min order with one being last if to count it as a gc and then divide by 2?
-    // Need to count number of occurrences, as now if we have multiple times we can can still have a gc
-    std::vector<std::vector<std::vector<boost::multiprecision::cpp_int>>> suffix_gc_count_0(
-        n_kmers,
-        std::vector<std::vector<boost::multiprecision::cpp_int>>(size + 1, std::vector<boost::multiprecision::cpp_int>(maxw + k, 0))
-    );
+    DensityRaceResult pri_race;
+    DensityRaceResult rev_race;
+    LFSRDensityResult pri_lfsr;
+    LFSRDensityResult rev_lfsr;
 
-    std::vector<std::vector<std::vector<boost::multiprecision::cpp_int>>> prefix_and_suffix_gc_count_0(
-        n_kmers,
-        std::vector<std::vector<boost::multiprecision::cpp_int>>(size + 1, std::vector<boost::multiprecision::cpp_int>(maxw + k, 0))
-    );
+    auto t_start = std::chrono::high_resolution_clock::now();
 
-    for (uint64_t suffix = 0; suffix < n_kmers; ++suffix) {
-        prefix_and_suffix_gc_count_0[suffix][adjusted_order[suffix]][0] = 1;
+    // 1 & 2. Primary Exact Threads (DFS + DP)
+    std::thread pri_exact_thread([&]() {
+        pri_race = prob_gc_race(w, k, order, timeout_seconds, &cancel_exact);
+        pri_exact_done.store(!pri_race.timed_out && pri_race.gc_count > 0, std::memory_order_release);
+    });
+
+    // 3 & 4. Reversed Exact Threads (DFS + DP)
+    std::thread rev_exact_thread([&]() {
+        rev_race = prob_gc_race(w, k, rev_order, timeout_seconds, &cancel_exact);
+        rev_exact_done.store(!rev_race.timed_out && rev_race.gc_count > 0, std::memory_order_release);
+    });
+
+    // 5. Primary LFSR thread (63-bit LFSR stream)
+    std::thread pri_lfsr_thread([&]() {
+        pri_lfsr = simulate_lfsr_density(w, k, order, pri_lfsr_stop, 0x123456789ABCDEF1ULL, false);
+    });
+
+    // 6. Reversed LFSR thread (63-bit LFSR stream)
+    std::thread rev_lfsr_thread([&]() {
+        rev_lfsr = simulate_lfsr_density(w, k, rev_order, rev_lfsr_stop, 0xFEDCBA9876543210ULL, false);
+    });
+
+    // Wait loop: checks every 2ms if exact finished or timeout reached
+    bool timed_out = false;
+    while (true) {
+        auto now = std::chrono::high_resolution_clock::now();
+        double elapsed = std::chrono::duration<double>(now - t_start).count();
+
+        bool both_exact_done = pri_exact_done.load(std::memory_order_acquire) &&
+                               rev_exact_done.load(std::memory_order_acquire);
+        if (both_exact_done) {
+            break;
+        }
+        if (elapsed >= timeout_seconds) {
+            timed_out = true;
+            cancel_exact.store(true, std::memory_order_relaxed);
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
-    uint64_t max_possible_order = *std::max_element(adjusted_order.begin(), adjusted_order.end());
+    // Stop LFSR threads and cancel any remaining exact work
+    pri_lfsr_stop.store(true, std::memory_order_relaxed);
+    rev_lfsr_stop.store(true, std::memory_order_relaxed);
+    cancel_exact.store(true, std::memory_order_relaxed);
 
+    pri_exact_thread.join();
+    rev_exact_thread.join();
+    pri_lfsr_thread.join();
+    rev_lfsr_thread.join();
 
-    std::vector<std::vector<std::vector<boost::multiprecision::cpp_int>>> prefix_gc_count_1(
-        n_kmers,
-        std::vector<std::vector<boost::multiprecision::cpp_int>>(size + 1, std::vector<boost::multiprecision::cpp_int>(maxw + k, 0))
-    );
-    std::vector<std::vector<std::vector<boost::multiprecision::cpp_int>>> not_gc_count_1(
-        n_kmers,
-        std::vector<std::vector<boost::multiprecision::cpp_int>>(size + 1, std::vector<boost::multiprecision::cpp_int>(maxw + k, 0))
-    );
-    std::vector<std::vector<std::vector<boost::multiprecision::cpp_int>>> suffix_gc_count_1(
-        n_kmers,
-        std::vector<std::vector<boost::multiprecision::cpp_int>>(size + 1, std::vector<boost::multiprecision::cpp_int>(maxw + k, 0))
-    );
-    std::vector<std::vector<std::vector<boost::multiprecision::cpp_int>>> prefix_and_suffix_gc_count_1(
-        n_kmers,
-        std::vector<std::vector<boost::multiprecision::cpp_int>>(size + 1, std::vector<boost::multiprecision::cpp_int>(maxw + k, 0))
-    );
+    bool both_exact = !timed_out && (!pri_race.timed_out && pri_race.gc_count > 0 && pri_race.elapsed_seconds <= timeout_seconds) &&
+                      (!rev_race.timed_out && rev_race.gc_count > 0 && rev_race.elapsed_seconds <= timeout_seconds);
 
+    if (both_exact) {
+        full_res.exact_won = true;
 
+        full_res.primary_is_exact = true;
+        full_res.primary_winner = pri_race.winner;
+        full_res.primary_gc = pri_race.gc_count;
+        full_res.primary_density = calc_density(pri_race.gc_count, k, w);
+        full_res.primary_factor = (w + 1) * full_res.primary_density;
+        full_res.primary_time = pri_race.elapsed_seconds;
 
+        full_res.reversed_is_exact = true;
+        full_res.reversed_winner = rev_race.winner;
+        full_res.reversed_gc = rev_race.gc_count;
+        full_res.reversed_density = calc_density(rev_race.gc_count, k, w);
+        full_res.reversed_factor = (w + 1) * full_res.reversed_density;
+        full_res.reversed_time = rev_race.elapsed_seconds;
+    } else {
+        full_res.exact_won = false;
 
-    for (uint32_t w = 1; w <= maxw; ++w) {
-        if (verbose) {
-            std::cout << "Window size: " << w << std::endl;
+        // Primary
+        if (!pri_race.timed_out && pri_race.gc_count > 0) {
+            full_res.primary_is_exact = true;
+            full_res.primary_winner = pri_race.winner;
+            full_res.primary_gc = pri_race.gc_count;
+            full_res.primary_density = calc_density(pri_race.gc_count, k, w);
+            full_res.primary_factor = (w + 1) * full_res.primary_density;
+            full_res.primary_time = pri_race.elapsed_seconds;
+        } else {
+            full_res.primary_is_exact = false;
+            full_res.primary_winner = "LFSR Simulation (63-bit)";
+            full_res.primary_gc = 0;
+            full_res.primary_density = pri_lfsr.density;
+            full_res.primary_factor = pri_lfsr.density_factor;
+            full_res.primary_time = pri_lfsr.elapsed_seconds;
+            full_res.primary_lfsr_windows = pri_lfsr.total_windows;
         }
-        for (uint64_t suffix = 0; suffix < n_kmers; ++suffix) {
-            
-            // reset the values in the temporary arrays
-            for (uint64_t min_order_in_window = 0; min_order_in_window <= max_possible_order; ++min_order_in_window) {
-                for (uint64_t min_apperances_in_window = 0; min_apperances_in_window < w+2; ++min_apperances_in_window) {
-                    suffix_gc_count_1[suffix][min_order_in_window][min_apperances_in_window] = 0;
-                    prefix_gc_count_1[suffix][min_order_in_window][min_apperances_in_window] = 0;
-                    not_gc_count_1[suffix][min_order_in_window][min_apperances_in_window] = 0;
-                    prefix_and_suffix_gc_count_1[suffix][min_order_in_window][min_apperances_in_window] = 0;
-                }
-			}
 
-            // generate the preceding kmers for the given suffix
-            uint64_t suff1 = suffix >> 1;
-            uint64_t suff2 = suff1 + (1ULL << (k - 1));
-
-
-            // case min order in window is strictly below the order of the suffix -> can only be a prefix GC or a non-gc
-            for (uint64_t min_order_in_window = 0; min_order_in_window < adjusted_order[suffix]; ++min_order_in_window) {
-                for (uint64_t min_apperances_in_window = 0; min_apperances_in_window < w +1; ++min_apperances_in_window) {
-                    prefix_gc_count_1[suffix][min_order_in_window][min_apperances_in_window] += prefix_gc_count_0[suff1][min_order_in_window][min_apperances_in_window] + prefix_gc_count_0[suff2][min_order_in_window][min_apperances_in_window];
-                    prefix_gc_count_1[suffix][min_order_in_window][min_apperances_in_window] += prefix_and_suffix_gc_count_0[suff1][min_order_in_window][min_apperances_in_window] + prefix_and_suffix_gc_count_0[suff2][min_order_in_window][min_apperances_in_window];
-
-                    not_gc_count_1[suffix][min_order_in_window][min_apperances_in_window] += not_gc_count_0[suff1][min_order_in_window][min_apperances_in_window] + not_gc_count_0[suff2][min_order_in_window][min_apperances_in_window];
-                    not_gc_count_1[suffix][min_order_in_window][min_apperances_in_window] += suffix_gc_count_0[suff1][min_order_in_window][min_apperances_in_window] + suffix_gc_count_0[suff2][min_order_in_window][min_apperances_in_window];
-                }
-            }
-            // case min order is same order as suffix -> will always be a gamechanger, but can be either a suffix or a prefix and suffix gamechanger
-            for (uint64_t min_apperances_in_window = 0; min_apperances_in_window < w +1; ++min_apperances_in_window) {
-                prefix_and_suffix_gc_count_1[suffix][adjusted_order[suffix]][min_apperances_in_window+1] += prefix_and_suffix_gc_count_0[suff1][adjusted_order[suffix]][min_apperances_in_window] + prefix_and_suffix_gc_count_0[suff2][adjusted_order[suffix]][min_apperances_in_window];
-                prefix_and_suffix_gc_count_1[suffix][adjusted_order[suffix]][min_apperances_in_window + 1] += prefix_gc_count_0[suff1][adjusted_order[suffix]][min_apperances_in_window] + prefix_gc_count_0[suff2][adjusted_order[suffix]][min_apperances_in_window];
-
-                suffix_gc_count_1[suffix][adjusted_order[suffix]][min_apperances_in_window + 1] += suffix_gc_count_0[suff1][adjusted_order[suffix]][min_apperances_in_window] + suffix_gc_count_0[suff2][adjusted_order[suffix]][min_apperances_in_window];
-                suffix_gc_count_1[suffix][adjusted_order[suffix]][min_apperances_in_window + 1] += not_gc_count_0[suff1][adjusted_order[suffix]][min_apperances_in_window] + not_gc_count_0[suff2][adjusted_order[suffix]][min_apperances_in_window];
-            }
-
-            // case min order is larger than the suffix -> can only be a suffix GC
-            for (uint64_t min_order_in_window = adjusted_order[suffix] + 1; min_order_in_window <= size; ++min_order_in_window) {
-                for (uint64_t min_apperances_in_window = 0; min_apperances_in_window < w + 1 ; ++min_apperances_in_window) {
-                    suffix_gc_count_1[suffix][adjusted_order[suffix]][0] += prefix_gc_count_0[suff1][min_order_in_window][min_apperances_in_window] + prefix_gc_count_0[suff2][min_order_in_window][min_apperances_in_window];
-                    suffix_gc_count_1[suffix][adjusted_order[suffix]][0] += suffix_gc_count_0[suff1][min_order_in_window][min_apperances_in_window] + suffix_gc_count_0[suff2][min_order_in_window][min_apperances_in_window];
-                    suffix_gc_count_1[suffix][adjusted_order[suffix]][0] += prefix_and_suffix_gc_count_0[suff1][min_order_in_window][min_apperances_in_window] + prefix_and_suffix_gc_count_0[suff2][min_order_in_window][min_apperances_in_window];
-                    suffix_gc_count_1[suffix][adjusted_order[suffix]][0] += not_gc_count_0[suff1][min_order_in_window][min_apperances_in_window] + not_gc_count_0[suff2][min_order_in_window][min_apperances_in_window];
-                }
-            }
+        // Reversed
+        if (!rev_race.timed_out && rev_race.gc_count > 0) {
+            full_res.reversed_is_exact = true;
+            full_res.reversed_winner = rev_race.winner;
+            full_res.reversed_gc = rev_race.gc_count;
+            full_res.reversed_density = calc_density(rev_race.gc_count, k, w);
+            full_res.reversed_factor = (w + 1) * full_res.reversed_density;
+            full_res.reversed_time = rev_race.elapsed_seconds;
+        } else {
+            full_res.reversed_is_exact = false;
+            full_res.reversed_winner = "LFSR Simulation (63-bit)";
+            full_res.reversed_gc = 0;
+            full_res.reversed_density = rev_lfsr.density;
+            full_res.reversed_factor = rev_lfsr.density_factor;
+            full_res.reversed_time = rev_lfsr.elapsed_seconds;
+            full_res.reversed_lfsr_windows = rev_lfsr.total_windows;
         }
-        using boost::multiprecision::cpp_dec_float_100;
-
-        cpp_dec_float_100 ans = 0;
-
-
-        for (uint64_t suffix = 0; suffix < n_kmers; ++suffix) {
-            for (uint64_t min_order_in_window = 0; min_order_in_window <= size; ++min_order_in_window) {
-                for (uint64_t min_apperances_in_window = 0; min_apperances_in_window < w + k; ++min_apperances_in_window) {
-                    ans += cpp_dec_float_100(suffix_gc_count_1[suffix][min_order_in_window][min_apperances_in_window]) / cpp_dec_float_100(min_apperances_in_window+1);
-                    ans += cpp_dec_float_100(prefix_gc_count_1[suffix][min_order_in_window][min_apperances_in_window]) / cpp_dec_float_100(min_apperances_in_window+1);
-                    ans += (2 * cpp_dec_float_100(prefix_and_suffix_gc_count_1[suffix][min_order_in_window][min_apperances_in_window]) / cpp_dec_float_100(min_apperances_in_window+1));
-                }
-            }
-        }
-        answers_per_w[w] = boost::multiprecision::cpp_int(ans);
-
-        std::swap(prefix_gc_count_0, prefix_gc_count_1);
-        std::swap(suffix_gc_count_0, suffix_gc_count_1);
-        std::swap(not_gc_count_0, not_gc_count_1);
-        std::swap(prefix_and_suffix_gc_count_0, prefix_and_suffix_gc_count_1);
     }
 
-    return answers_per_w;
+    full_res.dna_upper_bound = (full_res.primary_density + full_res.reversed_density) / 2.0;
+    full_res.dna_factor_upper_bound = (w + 1) * full_res.dna_upper_bound;
+
+    return full_res;
 }
 
-std::unordered_map<uint32_t, double> density_expected_dna_wide(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, bool verbose) {
-	auto answers_per_w = dna_wide_gc(w, k, order, verbose);
-    std::unordered_map<uint32_t, double> densities_per_w;
-    for (auto const& x : answers_per_w) {
-		densities_per_w[x.first] = calc_density(x.second, k, x.first);
-    }
-	return densities_per_w;
-}
+CanonicalMeasurementResult measure_canonical_density_race(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, double timeout_seconds) {
+    CanonicalMeasurementResult res;
+    if (w == 0 || order.empty() || k == 0) return res;
 
-// FUNCTIONS FOR PARTICULAR DENSITY ON DNA
+    std::atomic<bool> exact_done{false};
+    std::atomic<bool> exact_stop{false};
+    std::atomic<bool> lfsr_stop{false};
+    boost::multiprecision::cpp_int exact_gc = 0;
+    LFSRDensityResult lfsr_res;
+    double exact_time = 0.0;
 
-uint64_t gc_iterative_particular_dna(uint32_t w, uint32_t k, std::vector<uint64_t> order, std::vector<uint64_t> oddNumbers, std::vector<uint64_t> evenNumbers) {
-    uint64_t gc_count = 0;
-    uint32_t oddNumbersLength = static_cast<uint32_t>(oddNumbers.size());
-    for (size_t i = 0; i < oddNumbersLength; i++)
-    {
-        // for each odd sequence, we want to check whether or not it is a GC/not GC/ perhaps a GC
+    auto t_start = std::chrono::high_resolution_clock::now();
 
-        uint64_t oddSequence = oddNumbers[i];
-
-        uint64_t first_kmer = oddSequence >> w;
-        uint64_t minOrder = order[first_kmer];
-
-        // Stores the indices of the kmers that have the minimum order in binary, that is 0010100 means that the 3rd and 5th kmers have the minimum order
-        uint64_t minIndices = 1;
-
-        bool isFirstMin = true;
-        bool isMiddleMin = false;
-
-        // checks for all kmers except the last one
-        for (size_t j = 1; j < w; j++)
-        {
-            uint64_t kmer_at_j = (oddSequence >> (w - j)) & ((1ULL << k) - 1);
-            if (order[kmer_at_j] < minOrder) {
-                isFirstMin = false;
-                minOrder = order[kmer_at_j];
-                minIndices = 1ULL << j;
-                isMiddleMin = true;
-            }
-            else if (order[kmer_at_j] == minOrder) {
-                minIndices |= 1ULL << j;
-                isMiddleMin = true;
-			}
+    std::thread exact_thread([&]() {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        exact_gc = prob_gc_can(w, k, order, &exact_stop);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        if (!exact_stop.load(std::memory_order_relaxed) && exact_gc > 0) {
+            exact_time = std::chrono::duration<double>(t1 - t0).count();
+            exact_done.store(true, std::memory_order_release);
         }
+    });
 
-        // checks for the last kmer
-        bool isLastMin = false;
-        uint64_t kmer_at_w = oddSequence & ((1ULL << k) - 1);
-        if (order[kmer_at_w] < minOrder) {
-            // will always be a suffix GC
-			gc_count += 1;
-            continue;
-		}
-		else if (order[kmer_at_w] == minOrder) {
-			minIndices |= 1ULL << w;
-            isLastMin = true;
-		}
+    std::thread lfsr_thread([&]() {
+        lfsr_res = simulate_lfsr_density(w, k, order, lfsr_stop, 0x123456789ABCDEF1ULL, true);
+    });
 
-        // Finally we handle the cases where it COULD be a GC
-        if (isFirstMin || isLastMin) {
-            if (!isMiddleMin) {
-                gc_count += 1;
-                continue;
-            }
-            else {
-                // Here if this is an interesting case so we need to use the even sequence to check if it is a GC
-                uint64_t evenSequence = evenNumbers[i];
-
-                uint64_t evenFirstKmer = evenSequence >> w;
-                uint64_t evenLastKmer = evenSequence & ((1ULL << k) - 1);
-                uint64_t evenFirstOrder = order[evenFirstKmer];
-                uint64_t evenLastOrder = order[evenLastKmer];
-
-                bool canBePrefixGC = isFirstMin;
-                bool canBeSuffixGC = isLastMin;
-
-                for (size_t l = 1; l < w; l++)
-                {
-                    // skip indexes that aren't the minimum in the odd sequence
-                    if ((minIndices & (1ULL << l)) == 0) {
-						continue;
-					}
-                    // Early stopping
-                    if (!canBePrefixGC && !canBeSuffixGC) {
-                        break;
-                    }
-
-
-                    uint64_t kmer_at_l = (evenSequence >> (w - l)) & ((1ULL << k) - 1);
-                    uint64_t order_at_l = order[kmer_at_l];
-
-                    // check if this ruins prefix/suffix GC
-                    if (order_at_l < evenFirstOrder) {
-						canBePrefixGC = false;
-					}
-                    if (order_at_l <= evenLastOrder) {
-                        canBeSuffixGC = false;
-                    }
-                }
-                if (canBePrefixGC || canBeSuffixGC) {
-					gc_count += 1;
-				}
-            }
-			
-
+    bool timed_out = false;
+    while (true) {
+        auto now = std::chrono::high_resolution_clock::now();
+        double elapsed = std::chrono::duration<double>(now - t_start).count();
+        if (exact_done.load(std::memory_order_acquire)) {
+            break;
         }
-			
-    }
-    return gc_count;
-}
-
-uint64_t gc_iterative_particular_binary(uint32_t w, uint32_t k, std::vector<uint64_t> order, std::vector<uint64_t> numbers) {
-    uint64_t gc_count = 0;
-    uint32_t numbersLength = static_cast<uint32_t>(numbers.size());
-
-    for (size_t i = 0; i < numbersLength; i++)
-    {
-        uint64_t sequence = numbers[i];
-        uint64_t first_kmer = sequence >> w;
-        uint64_t minOrder = order[first_kmer];
-
-        bool isFirstMin = true;
-
-        // check for all kmers except the last one
-        for (size_t j = 1; j < w; j++)
-		{
-			uint64_t kmer_at_j = (sequence >> (w - j)) & ((1ULL << k) - 1);
-			if (order[kmer_at_j] < minOrder) {
-				isFirstMin = false;
-				minOrder = order[kmer_at_j];
-			}
-		}
-
- 
-
-        // Suffix GC
-        uint64_t kmer_at_w = sequence & ((1ULL << k) - 1);
-        if (order[kmer_at_w] < minOrder) {
-			gc_count += 1;
-			continue;
-		}
-
-        // Prefix GC
-        if (isFirstMin) {
-            gc_count += 1;
-            continue;
+        if (elapsed >= timeout_seconds) {
+            timed_out = true;
+            exact_stop.store(true, std::memory_order_relaxed);
+            break;
         }
-
-
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
-    return gc_count;
+    exact_stop.store(true, std::memory_order_relaxed);
+    lfsr_stop.store(true, std::memory_order_relaxed);
+    exact_thread.join();
+    lfsr_thread.join();
+
+    if (!timed_out && exact_done.load(std::memory_order_acquire) && exact_time <= timeout_seconds) {
+        res.is_exact = true;
+        res.winner = "prob_gc_can (Exact Canonical Windows Counting)";
+        res.gc_count = exact_gc;
+        res.density = calc_density(exact_gc, k, w);
+        res.density_factor = (w + 1) * res.density;
+        res.elapsed_seconds = exact_time;
+    } else {
+        res.is_exact = false;
+        res.winner = "LFSR Simulation (63-bit)";
+        res.gc_count = 0;
+        res.density = lfsr_res.density;
+        res.density_factor = lfsr_res.density_factor;
+        res.elapsed_seconds = lfsr_res.elapsed_seconds;
+        res.lfsr_windows = lfsr_res.total_windows;
+    }
+
+    return res;
 }
-
-double density_particular_dna(uint32_t W, uint32_t K, Config& config, std::vector<uint64_t> order)
-{
-    auto [oddNumbers, evenNumbers] = load_odd_even_pair_from_file(config, W,K);
-    uint64_t gcCount = gc_iterative_particular_dna(W, K, order, oddNumbers, evenNumbers);
-    uint64_t kmers_picked = gcCount + 1;
-    uint32_t oddNumbersLength = static_cast<uint32_t>(oddNumbers.size());
-    uint32_t kmers_possible = oddNumbersLength + W; // since each context has w+1 kmers;
-
-    double density = calc_density_specific<uint64_t>(kmers_picked, K, W, kmers_possible);
-    return density;
-}
-
-double density_dna(uint32_t W, uint32_t K, double min_alpha, double max_alpha, bool swapped) {
-    std::vector<uint64_t> order = load_order(W, K, min_alpha, max_alpha, swapped);
-    uint64_t gc_count = prob_gc_dna(W, K, order);
-    double density = calc_density<uint64_t>(gc_count, 2 * W, 2 * K);
-    return density;
-}
-
 
