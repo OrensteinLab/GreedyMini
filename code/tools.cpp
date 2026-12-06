@@ -230,17 +230,17 @@ std::vector<uint64_t> load_order_path(const std::string& path) {
     std::string ext = std::filesystem::path(path).extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
-    if (ext == ".txt" || ext == ".csv") {
+    if (ext == ".csv") {
         return load_order_text(path);
     }
 
-    // Try binary vector load first
+    // Try binary vector load first (.gm / .bin)
     std::vector<uint64_t> order = load_vector_from_file(path);
     if (!order.empty()) {
         return order;
     }
 
-    // Fallback: try text parsing
+    // Fallback: try parsing
     return load_order_text(path);
 }
 
@@ -253,13 +253,7 @@ void save_order_path(const std::string& path, const std::vector<uint64_t>& order
     std::string ext = p.extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
 
-    if (ext == ".txt") {
-        std::ofstream out(path);
-        for (auto val : order) {
-            out << val << "\n";
-        }
-    }
-    else if (ext == ".csv") {
+    if (ext == ".csv") {
         std::ofstream out(path);
         for (size_t i = 0; i < order.size(); ++i) {
             out << order[i] << (i + 1 < order.size() ? "," : "\n");

@@ -33,7 +33,7 @@ void print_usage(const char* prog_name) {
               << "  improve    Improve an existing minimizer order via Swapper (auto 1s calibration)\n"
               << "  measure    Measure binary density and DNA upper bound (parallel race: DFS vs DP vs LFSR)\n"
               << "  extend_k   Extend an existing order step-by-step from k to k_extended (with Swapper)\n"
-              << "  export     Convert an order between formats (.gm, .bin, .txt, .csv)\n"
+              << "  export     Convert an order between formats (.gm, .bin, .csv)\n"
               << "  menu       Launch the interactive configuration and execution menu\n"
               << "  help       Display this help message\n\n"
               << "Options:\n"
@@ -54,11 +54,15 @@ void print_usage(const char* prog_name) {
               << "  --method <name>                Creation method: 'greedyE' (default), 'random'\n"
               << "  --min_alpha <float>            Minimum alpha for GreedyE (default: 0.939088)\n"
               << "  --max_alpha <float>            Maximum alpha for GreedyE (default: 0.999590)\n"
-              << "  --format, -output_format <fmt> Format: 'gm', 'bin', 'txt', 'csv' (default: gm)\n"
+              << "  --format, -output_format <fmt> Format: 'gm', 'bin', 'csv' (default: gm)\n"
               << "  --report_interval <secs>       Interval in seconds for live lowest density progress (default: 5.0)\n"
               << "  --csv <file>                   Output CSV file path for wide density measurements\n"
               << "  -h, --help                     Display this help message\n\n"
               << "Notes:\n"
+              << "  - Universal Hitting Set (UHS): GreedyE and GreedyCan guarantee 100% hitting set coverage\n"
+              << "    over all (w+k-1)-bit windows via a concluding DFS completion pass. Unranked k-mers outside\n"
+              << "    the UHS receive placeholder rank 2^k and are frozen. Swapping optimizes only UHS k-mers.\n"
+              << "    Swapper transfers effectively from smaller w to larger W (since smaller w requires a larger UHS).\n"
               << "  - Swapper automatically calibrates both algorithms (SwapDP & SwapDFS) for 1 second,\n"
               << "    selects the faster algorithm, and executes with 0 timer checks per iteration in workers.\n"
               << "  - Density measurement runs exact algorithms in parallel concurrently with a fast\n"
@@ -172,7 +176,13 @@ bool parse_arguments(int argc, char* argv[], Config& config) {
             if (i + 1 < argc) config.max_alpha = std::stod(argv[++i]);
         }
         else if (arg == "--format" || arg == "--save_format" || arg == "-output_format" || arg == "--output_format") {
-            if (i + 1 < argc) config.save_format = argv[++i];
+            if (i + 1 < argc) {
+                config.save_format = argv[++i];
+                if (config.save_format == "txt" || config.save_format == ".txt") {
+                    std::cerr << "Notice: '.txt' format is deprecated. Defaulting to sole supported minimizer format '.gm'.\n";
+                    config.save_format = "gm";
+                }
+            }
         }
         else if (arg == "--csv" || arg == "--csv_path" || arg == "-csv") {
             if (i + 1 < argc) config.csv_path = argv[++i];
@@ -307,6 +317,9 @@ void run_create(Config& config) {
         std::cout << " Total Candidates Generated/Kept: " << candidates.size() << "\n";
         std::cout << " Best Canonical Binary Density:   " << std::fixed << std::setprecision(6) << candidates[0].binary_density << "\n";
         std::cout << " Best Canonical Density Factor:   " << std::setprecision(4) << candidates[0].binary_factor << "\n";
+        std::cout << " Reversed Density Factor:         " << std::setprecision(4) << candidates[0].rev_factor << "\n";
+        std::cout << " DNA Density Upper Bound:         " << std::setprecision(6) << candidates[0].dna_upper_bound << "\n";
+        std::cout << " DNA Density Factor Upper Bound:  " << std::setprecision(4) << candidates[0].dna_factor << "\n";
         std::cout << " Primary Order Saved:             " << main_path << "\n";
         if (candidates.size() > 1) {
             std::cout << " All " << candidates.size() << " Orders Saved: " << stem << "_top1" << ext << " .. _top" << candidates.size() << ext << "\n";
@@ -522,7 +535,11 @@ void run_improve(Config& config) {
         std::cout << " Algorithm Used:  " << res.algorithm << "\n";
         std::cout << " Initial Canonical Binary Density: " << std::fixed << std::setprecision(6) << init_density
                   << " (factor: " << std::setprecision(4) << init_factor << ")\n";
+        std::cout << " Initial DNA Upper Bound:          " << std::setprecision(6) << init_density
+                  << " (factor: " << std::setprecision(4) << init_factor << ")\n";
         std::cout << " Final Canonical Binary Density:   " << std::fixed << std::setprecision(6) << final_density
+                  << " (factor: " << std::setprecision(4) << final_factor << ")\n";
+        std::cout << " Final DNA Upper Bound:            " << std::setprecision(6) << final_density
                   << " (factor: " << std::setprecision(4) << final_factor << ")\n";
 
         save_order_path(config.output_path, improved_order);
@@ -647,6 +664,23 @@ void run_measure(Config& config) {
         }
     }
 
+    bool is_can = is_canonical_order(order, config.k);
+    if (config.canonical || is_can) {
+        if (!is_can) {
+            std::cout << "[Canonical] Loaded order is not canonical.\n";
+            std::cout << "            Converting to canonical order (effective rank = min(rank(x), rank(rev(x))))...\n";
+            order = make_canonical_order(order, config.k);
+            is_can = true;
+        } else {
+            std::cout << "[Canonical] Detected canonical order: order[x] == order[rev(x)] for all k-mers.\n";
+        }
+    }
+
+    uint64_t filled = fill_placeholder_ranks(order, config.k, is_can || config.canonical);
+    if (filled > 0) {
+        std::cout << "[Order Completion] Assigned sequential ranks to " << filled << " unranked placeholder (2^k) k-mers.\n";
+    }
+
     // If FASTA sequence file is provided, measure empirical density on the real sequence
     if (!config.fasta_path.empty()) {
         std::cout << "\n======================================================\n";
@@ -663,16 +697,7 @@ void run_measure(Config& config) {
         std::cout << "======================================================\n\n";
     }
 
-    bool is_can = is_canonical_order(order, config.k);
     if (config.canonical || is_can) {
-        if (!is_can) {
-            std::cout << "[Canonical] Loaded order is not canonical.\n";
-            std::cout << "            Converting to canonical order (effective rank = min(rank(x), rank(rev(x))))...\n";
-            order = make_canonical_order(order, config.k);
-        } else {
-            std::cout << "[Canonical] Detected canonical order: order[x] == order[rev(x)] for all k-mers.\n";
-        }
-
         std::cout << "\n======================================================\n";
         std::cout << " Canonical Minimizer Density Measurement (w=" << config.w << ", k=" << config.k << ")\n";
         std::cout << " Order File: " << config.path << "\n";
@@ -687,6 +712,9 @@ void run_measure(Config& config) {
             std::cout << "Canonical Charged (w+k)-Windows Count: " << can_res.gc_count << "\n";
             std::cout << "Canonical Binary Density:              " << std::fixed << std::setprecision(6) << can_res.density << "\n";
             std::cout << "Canonical Density Factor:              " << std::setprecision(4) << can_res.density_factor << "\n";
+            std::cout << "Reversed Density Factor:               " << std::setprecision(4) << can_res.reversed_factor << "\n";
+            std::cout << "DNA Density Upper Bound:               " << std::setprecision(6) << can_res.dna_upper_bound << "\n";
+            std::cout << "DNA Density Factor Upper Bound:        " << std::setprecision(4) << can_res.dna_factor_upper_bound << "\n";
             std::cout << "Computation Time:                      " << std::setprecision(4) << can_res.elapsed_seconds << " s\n";
         } else {
             std::cout << "\n--- Canonical Density Results (LFSR 63-bit Stream Simulation) (w=" << config.w << ", k=" << config.k << ") ---\n";
@@ -695,6 +723,9 @@ void run_measure(Config& config) {
             std::cout << "LFSR Random Windows Processed:         " << can_res.lfsr_windows << "\n";
             std::cout << "Canonical Binary Density:              " << std::fixed << std::setprecision(6) << can_res.density << "\n";
             std::cout << "Canonical Density Factor:              " << std::setprecision(4) << can_res.density_factor << "\n";
+            std::cout << "Reversed Density Factor:               " << std::setprecision(4) << can_res.reversed_factor << "\n";
+            std::cout << "DNA Density Upper Bound:               " << std::setprecision(6) << can_res.dna_upper_bound << "\n";
+            std::cout << "DNA Density Factor Upper Bound:        " << std::setprecision(4) << can_res.dna_factor_upper_bound << "\n";
             std::cout << "Simulation Time:                       " << std::setprecision(4) << can_res.elapsed_seconds << " s\n";
         }
         std::cout << "======================================================\n\n";
@@ -704,7 +735,7 @@ void run_measure(Config& config) {
             std::ofstream csv;
             if (!config.csv_path.empty()) {
                 csv.open(config.csv_path);
-                csv << "w,k,charged_windows,density,density_factor\n";
+                csv << "w,k,charged_windows,density,density_factor,reversed_factor,dna_upper_bound,dna_factor_upper_bound\n";
             }
             for (uint32_t cur_w = 1; cur_w <= config.w_max; ++cur_w) {
                 boost::multiprecision::cpp_int cur_gc = prob_gc_can(cur_w, config.k, order);
@@ -712,9 +743,11 @@ void run_measure(Config& config) {
                 double f = (cur_w + 1) * d;
                 std::cout << "w=" << std::setw(3) << cur_w << " | Windows: " << cur_gc 
                           << " | Density: " << std::fixed << std::setprecision(6) << d 
-                          << " | Factor: " << std::setprecision(4) << f << "\n";
+                          << " | Factor: " << std::setprecision(4) << f 
+                          << " | DNA Upper Bound: " << std::setprecision(6) << d 
+                          << " (Factor: " << std::setprecision(4) << f << ")\n";
                 if (csv.is_open()) {
-                    csv << cur_w << "," << config.k << "," << cur_gc << "," << std::fixed << std::setprecision(6) << d << "," << std::setprecision(4) << f << "\n";
+                    csv << cur_w << "," << config.k << "," << cur_gc << "," << std::fixed << std::setprecision(6) << d << "," << std::setprecision(4) << f << "," << f << "," << d << "," << f << "\n";
                 }
             }
             if (csv.is_open()) {
@@ -782,7 +815,40 @@ void run_measure(Config& config) {
     }
     std::cout << "======================================================\n\n";
 
-    if (!config.csv_path.empty()) {
+    if (config.w_max > 0) {
+        std::cout << "Measuring density across range w = 1.." << config.w_max << "...\n";
+        std::ofstream csv;
+        if (!config.csv_path.empty()) {
+            csv.open(config.csv_path);
+            csv << "w,k,charged_windows,density,density_factor,reversed_factor,dna_upper_bound,dna_factor_upper_bound\n";
+        }
+        std::vector<uint64_t> rev_order(order.size());
+        for (size_t i = 0; i < order.size(); ++i) rev_order[reverse_kmer(i, config.k)] = order[i];
+
+        for (uint32_t cur_w = 1; cur_w <= config.w_max; ++cur_w) {
+            boost::multiprecision::cpp_int cur_gc = compute_gc_count(cur_w, config.k, order);
+            boost::multiprecision::cpp_int rev_gc = compute_gc_count(cur_w, config.k, rev_order);
+            double d = calc_density(cur_gc, config.k, cur_w);
+            double rev_d = calc_density(rev_gc, config.k, cur_w);
+            double f = (cur_w + 1) * d;
+            double rev_f = (cur_w + 1) * rev_d;
+            double dna_bound = (d + rev_d) / 2.0;
+            double dna_f = (cur_w + 1) * dna_bound;
+
+            std::cout << "w=" << std::setw(3) << cur_w << " | Windows: " << cur_gc 
+                      << " | Density: " << std::fixed << std::setprecision(6) << d 
+                      << " | Factor: " << std::setprecision(4) << f 
+                      << " | DNA Upper Bound: " << std::setprecision(6) << dna_bound 
+                      << " (Factor: " << std::setprecision(4) << dna_f << ")\n";
+            if (csv.is_open()) {
+                csv << cur_w << "," << config.k << "," << cur_gc << "," << std::fixed << std::setprecision(6) << d << "," << std::setprecision(4) << f << "," << rev_f << "," << dna_bound << "," << dna_f << "\n";
+            }
+        }
+        if (csv.is_open()) {
+            std::cout << "Saved range measurements to: " << config.csv_path << "\n";
+        }
+    }
+    else if (!config.csv_path.empty()) {
         std::ofstream csv(config.csv_path, std::ios::app);
         if (csv.is_open()) {
             csv << config.w << "," << config.k << "," << race_res.primary_density << "," << race_res.primary_factor << ","
@@ -845,7 +911,8 @@ void run_extend_k(Config& config) {
             boost::multiprecision::cpp_int init_gc = prob_gc_can(config.w, config.k, order);
             double init_d = calc_density(init_gc, config.k, config.w);
             std::cout << "Initial Canonical Density (k=" << config.k << "): " << std::fixed << std::setprecision(6) 
-                      << init_d << " (factor: " << (config.w + 1) * init_d << ")\n";
+                      << init_d << " (factor: " << (config.w + 1) * init_d 
+                      << " | DNA Upper Bound: " << init_d << ")\n";
         }
 
         std::vector<uint64_t> current_order = order;
@@ -863,7 +930,8 @@ void run_extend_k(Config& config) {
                 boost::multiprecision::cpp_int ext_gc = prob_gc_can(config.w, step_k, current_order);
                 double ext_d = calc_density(ext_gc, step_k, config.w);
                 std::cout << "Pre-swap Canonical Density (k=" << step_k << "): " << std::fixed << std::setprecision(6) 
-                          << ext_d << " (factor: " << (config.w + 1) * ext_d << ")\n";
+                          << ext_d << " (factor: " << (config.w + 1) * ext_d 
+                          << " | DNA Upper Bound: " << ext_d << ")\n";
 
                 if (config.max_swapper_time_minutes > 0) {
                     std::cout << "Improving k=" << step_k << " canonical order with Swapper (" 
@@ -880,7 +948,8 @@ void run_extend_k(Config& config) {
                     double post_d = calc_density(post_gc, step_k, config.w);
                     double post_fac = (config.w + 1) * post_d;
                     std::cout << "Post-swap Canonical Density (k=" << step_k << "): " << std::fixed << std::setprecision(6) 
-                              << post_d << " (factor: " << std::setprecision(4) << post_fac << ")\n";
+                              << post_d << " (factor: " << std::setprecision(4) << post_fac 
+                              << " | DNA Upper Bound: " << post_d << ")\n";
                 }
             }
         }
@@ -1127,6 +1196,9 @@ void run_create_smaller_w_and_improve(Config& config, uint32_t w_base, uint32_t 
         std::cout << " Canonical Optimization Completed in " << std::fixed << std::setprecision(2) << total_elapsed << " s\n";
         std::cout << " Best Canonical Binary Density (w=" << w_target << "): " << std::fixed << std::setprecision(6) << candidates[0].binary_density << "\n";
         std::cout << " Best Canonical Density Factor:             " << std::setprecision(4) << candidates[0].binary_factor << "\n";
+        std::cout << " Reversed Density Factor:                   " << std::setprecision(4) << candidates[0].rev_factor << "\n";
+        std::cout << " DNA Density Upper Bound:                   " << std::setprecision(6) << candidates[0].dna_upper_bound << "\n";
+        std::cout << " DNA Density Factor Upper Bound:            " << std::setprecision(4) << candidates[0].dna_factor << "\n";
         std::cout << " Primary Order Saved:                       " << main_path << "\n";
         if (candidates.size() > 1) {
             std::cout << " All " << candidates.size() << " Orders Saved: " << stem << "_top1" << ext << " .. _top" << candidates.size() << ext << "\n";
@@ -1413,7 +1485,7 @@ static std::vector<OrderFileInfo> get_saved_orders(const std::vector<std::string
 
             std::string ext = entry.path().extension().string();
             std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (ext == ".gm" || ext == ".bin" || ext == ".txt" || ext == ".csv") {
+            if (ext == ".gm" || ext == ".bin" || ext == ".csv") {
                 std::string fname = entry.path().filename().string();
                 if (fname == "log_file.txt" || fname.find("log") != std::string::npos) {
                     continue;
@@ -1433,7 +1505,7 @@ static std::vector<OrderFileInfo> get_saved_orders(const std::vector<std::string
     return files;
 }
 
-static std::string select_or_input_order(const std::string& default_prompt = "Input minimizer path (.gm / .bin / .txt / .csv)") {
+static std::string select_or_input_order(const std::string& default_prompt = "Input minimizer path (.gm / .bin / .csv)") {
     auto saved_orders = get_saved_orders();
 
     if (!saved_orders.empty()) {
@@ -1477,6 +1549,7 @@ void run_interactive_menu(Config& config) {
                   << "  - Default Format:    " << config.save_format << "\n"
                   << "  - Swapper Mode:      Auto Calibration (1s benchmark -> fastest algorithm)\n"
                   << "  - Reverse Symmetry:  Always Enabled (best binary orientation selected)\n"
+                  << "  - Alpha Range:       [" << config.min_alpha << ", " << config.max_alpha << "]\n"
                   << "------------------------------------------------------\n"
                   << "Actions:\n"
                   << "  1. Create a new minimizer order (GreedyE / GreedyCan / Random)\n"
@@ -1485,7 +1558,7 @@ void run_interactive_menu(Config& config) {
                   << "  4. Extend K step-by-step (k -> k_extended with Swapper)\n"
                   << "  5. Create + Extend K (Generate base order and extend step-by-step)\n"
                   << "  6. Measure density (Exact DFS vs DP vs LFSR race, or empirical on FASTA)\n"
-                  << "  7. Export minimizer format (.gm, .bin, .txt, .csv)\n"
+                  << "  7. Export minimizer format (.gm, .bin, .csv)\n"
                   << "  8. Configure Settings\n"
                   << "  0. Exit\n"
                   << "======================================================\n";
@@ -1511,6 +1584,8 @@ void run_interactive_menu(Config& config) {
             } catch (...) {}
 
             std::string runs_str = (meth_choice == "2") ? "" : read_input(type_choice == "2" ? "GreedyCan runs" : "GreedyE runs", std::to_string(config.greedyE_runs));
+            std::string min_alpha_str = (meth_choice == "2") ? "" : read_input("Min alpha", std::to_string(config.min_alpha));
+            std::string max_alpha_str = (meth_choice == "2") ? "" : read_input("Max alpha", std::to_string(config.max_alpha));
             std::string top_str = read_input("Number of top orders to keep/save", std::to_string(config.top_orders));
             std::string swap_str = read_input("Run Swapper on orders? Enter minutes per attempt (0 to skip)", "0");
             std::string att_str = "1";
@@ -1525,6 +1600,8 @@ void run_interactive_menu(Config& config) {
                 op.k = parsed_k;
                 op.method = (meth_choice == "2" ? "random" : "greedyE");
                 if (!runs_str.empty()) op.greedyE_runs = std::stoul(runs_str);
+                if (!min_alpha_str.empty()) op.min_alpha = std::stod(min_alpha_str);
+                if (!max_alpha_str.empty()) op.max_alpha = std::stod(max_alpha_str);
                 op.top_orders = std::max(1u, static_cast<uint32_t>(std::stoul(top_str)));
                 op.create_swapper_time_minutes = std::max(0.0, std::stod(swap_str));
                 op.swapper_attempts = std::max(1u, static_cast<uint32_t>(std::stoul(att_str)));
@@ -1582,6 +1659,8 @@ void run_interactive_menu(Config& config) {
             std::string k_str = read_input("K-mer size k", "10");
             std::string meth_choice = read_input(type_choice == "2" ? "Method (1: GreedyCan, 2: Random Canonical)" : "Method (1: GreedyE, 2: Random)", "1");
             std::string runs_str = (meth_choice == "2") ? "" : read_input(type_choice == "2" ? "GreedyCan runs" : "GreedyE runs", std::to_string(config.greedyE_runs));
+            std::string min_alpha_str = (meth_choice == "2") ? "" : read_input("Min alpha", std::to_string(config.min_alpha));
+            std::string max_alpha_str = (meth_choice == "2") ? "" : read_input("Max alpha", std::to_string(config.max_alpha));
             std::string top_str = read_input("Number of top orders from base generation to optimize", "10");
             std::string swap_str = read_input("Swapper time in minutes per candidate attempt", "2.0");
             std::string att_str = read_input("Swapper attempts/climbs per candidate order", std::to_string(config.swapper_attempts));
@@ -1595,6 +1674,8 @@ void run_interactive_menu(Config& config) {
                 op.k = std::stoul(k_str);
                 op.method = (meth_choice == "2" ? "random" : "greedyE");
                 if (!runs_str.empty()) op.greedyE_runs = std::stoul(runs_str);
+                if (!min_alpha_str.empty()) op.min_alpha = std::stod(min_alpha_str);
+                if (!max_alpha_str.empty()) op.max_alpha = std::stod(max_alpha_str);
                 op.top_orders = std::max(1u, static_cast<uint32_t>(std::stoul(top_str)));
                 op.max_swapper_time_minutes = std::max(0.0, std::stod(swap_str));
                 op.swapper_attempts = std::max(1u, static_cast<uint32_t>(std::stoul(att_str)));
@@ -1652,6 +1733,8 @@ void run_interactive_menu(Config& config) {
             std::string init_k_str = read_input("Initial K-mer size k", "4");
             std::string target_k_str = read_input(type_choice == "2" ? "Target extended K-mer size k (step +2)" : "Target extended K-mer size k", "10");
             std::string runs_str = read_input(type_choice == "2" ? "GreedyCan runs for base order" : "GreedyE runs for base order", std::to_string(config.greedyE_runs));
+            std::string min_alpha_str = read_input("Min alpha for base order", std::to_string(config.min_alpha));
+            std::string max_alpha_str = read_input("Max alpha for base order", std::to_string(config.max_alpha));
             std::string time_str = read_input("Swapper time per step in minutes (0 to skip swapping)", std::to_string(config.max_swapper_time_minutes));
 
             Config op = config;
@@ -1661,6 +1744,8 @@ void run_interactive_menu(Config& config) {
                 uint32_t init_k = std::stoul(init_k_str);
                 uint32_t target_k = std::stoul(target_k_str);
                 op.greedyE_runs = std::stoul(runs_str);
+                if (!min_alpha_str.empty()) op.min_alpha = std::stod(min_alpha_str);
+                if (!max_alpha_str.empty()) op.max_alpha = std::stod(max_alpha_str);
                 op.max_swapper_time_minutes = std::stod(time_str);
 
                 std::string def_out = "output/minimizers/w" + std::to_string(op.w) + "_k" + std::to_string(target_k) + "_from_k" + std::to_string(init_k) + (op.canonical ? "_can." : ".") + op.save_format;
@@ -1714,7 +1799,7 @@ void run_interactive_menu(Config& config) {
                 pause_menu();
                 continue;
             }
-            std::string fmt_str = read_input("Target format (gm, bin, txt, csv)", "csv");
+            std::string fmt_str = read_input("Target format (gm, bin, csv)", "csv");
 
             Config op = config;
             try {
@@ -1741,10 +1826,11 @@ void run_interactive_menu(Config& config) {
                           << "  6. Change Default File Format [Currently: " << config.save_format << "]\n"
                           << "  7. Change Live Reporting Interval [Currently: " << config.report_interval_seconds << " s]\n"
                           << "  8. Change Default Density Race Timeout [Currently: " << config.measure_timeout << " s]\n"
+                          << "  9. Change Alpha Range [Currently: " << config.min_alpha << " - " << config.max_alpha << "]\n"
                           << "  0. Back to Main Menu\n"
                           << "  (Note: Reverse symmetry and swapper auto-calibration are always active)\n"
                           << "--------------------------------------------------------\n";
-                std::string set_choice = read_input("Select setting to change [0-8]", "0");
+                std::string set_choice = read_input("Select setting to change [0-9]", "0");
                 if (set_choice == "0") break;
 
                 try {
@@ -1774,7 +1860,11 @@ void run_interactive_menu(Config& config) {
                         std::cout << "GreedyE runs set to: " << config.greedyE_runs << "\n";
                     }
                     else if (set_choice == "6") {
-                        std::string f = read_input("Enter default format (gm, bin, txt, csv)", config.save_format);
+                        std::string f = read_input("Enter default format (gm, bin, csv)", config.save_format);
+                        if (f == "txt" || f == ".txt") {
+                            std::cout << "Notice: '.txt' format is deprecated. Defaulting to '.gm'.\n";
+                            f = "gm";
+                        }
                         config.save_format = f;
                         std::cout << "Default format set to: " << config.save_format << "\n";
                     }
@@ -1787,6 +1877,13 @@ void run_interactive_menu(Config& config) {
                         std::string tout = read_input("Enter default density race timeout in seconds", std::to_string(config.measure_timeout));
                         config.measure_timeout = std::max(0.1, std::stod(tout));
                         std::cout << "Density race timeout set to: " << config.measure_timeout << " s\n";
+                    }
+                    else if (set_choice == "9") {
+                        std::string a_min = read_input("Enter min alpha", std::to_string(config.min_alpha));
+                        std::string a_max = read_input("Enter max alpha", std::to_string(config.max_alpha));
+                        config.min_alpha = std::stod(a_min);
+                        config.max_alpha = std::stod(a_max);
+                        std::cout << "Alpha range set to: [" << config.min_alpha << ", " << config.max_alpha << "]\n";
                     }
                 }
                 catch (const std::exception& e) {
@@ -1824,13 +1921,13 @@ int main(int argc, char* argv[]) {
     config.init_log();
 
     try {
-        if (config.mode == "create" || config.mode == "generate" || config.mode == "expected") {
+        if (config.mode == "create" || config.mode == "generate" || config.mode == "expected" || config.mode == "greedyE" || config.mode == "greedyCan") {
             run_create(config);
         }
-        else if (config.mode == "improve" || config.mode == "swap") {
+        else if (config.mode == "improve" || config.mode == "swap" || config.mode == "swapper") {
             run_improve(config);
         }
-        else if (config.mode == "measure" || config.mode == "density") {
+        else if (config.mode == "measure" || config.mode == "density" || config.mode == "density_race" || config.mode == "calc_density") {
             run_measure(config);
         }
         else if (config.mode == "extend_k") {

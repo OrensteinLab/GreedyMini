@@ -550,7 +550,7 @@ struct DequeNode {
     uint64_t pos;
 };
 
-LFSRDensityResult simulate_lfsr_density(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>& stop_flag, uint64_t seed, bool canonical) {
+LFSRDensityResult simulate_lfsr_density(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>& stop_flag, uint64_t seed, bool canonical, std::atomic<uint64_t>* progress_windows) {
     LFSRDensityResult result;
     if (w == 0 || order.empty() || k == 0) return result;
 
@@ -608,8 +608,8 @@ LFSRDensityResult simulate_lfsr_density(uint32_t w, uint32_t k, const std::vecto
     uint64_t minimizer_spots = 0;
     uint64_t prev_min_pos = UINT64_MAX;
 
-    // Fast streaming loop
-    while (!stop_flag.load(std::memory_order_relaxed)) {
+    // Fast streaming loop - execute at least one full batch so total_windows is never 0
+    do {
         // Chunk of 65536 iterations between atomic flag checks for maximum throughput
         for (uint32_t step = 0; step < 65536; ++step) {
             uint64_t bit = ((lfsr_state >> 62) ^ (lfsr_state >> 61)) & 1ULL;
@@ -628,7 +628,10 @@ LFSRDensityResult simulate_lfsr_density(uint32_t w, uint32_t k, const std::vecto
             total_windows++;
             cur_pos++;
         }
-    }
+        if (progress_windows) {
+            progress_windows->store(total_windows, std::memory_order_relaxed);
+        }
+    } while (!stop_flag.load(std::memory_order_relaxed));
 
     auto t_end = std::chrono::high_resolution_clock::now();
     result.elapsed_seconds = std::chrono::duration<double>(t_end - t_start).count();
@@ -653,6 +656,8 @@ FullDensityMeasurementResult measure_density_parallel_race(uint32_t w, uint32_t 
     std::atomic<bool> cancel_exact{false};
     std::atomic<bool> pri_lfsr_stop{false};
     std::atomic<bool> rev_lfsr_stop{false};
+    std::atomic<uint64_t> pri_lfsr_windows{0};
+    std::atomic<uint64_t> rev_lfsr_windows{0};
 
     DensityRaceResult pri_race;
     DensityRaceResult rev_race;
@@ -675,12 +680,12 @@ FullDensityMeasurementResult measure_density_parallel_race(uint32_t w, uint32_t 
 
     // 5. Primary LFSR thread (63-bit LFSR stream)
     std::thread pri_lfsr_thread([&]() {
-        pri_lfsr = simulate_lfsr_density(w, k, order, pri_lfsr_stop, 0x123456789ABCDEF1ULL, false);
+        pri_lfsr = simulate_lfsr_density(w, k, order, pri_lfsr_stop, 0x123456789ABCDEF1ULL, false, &pri_lfsr_windows);
     });
 
     // 6. Reversed LFSR thread (63-bit LFSR stream)
     std::thread rev_lfsr_thread([&]() {
-        rev_lfsr = simulate_lfsr_density(w, k, rev_order, rev_lfsr_stop, 0xFEDCBA9876543210ULL, false);
+        rev_lfsr = simulate_lfsr_density(w, k, rev_order, rev_lfsr_stop, 0xFEDCBA9876543210ULL, false, &rev_lfsr_windows);
     });
 
     // Wait loop: checks every 2ms if exact finished or timeout reached
@@ -700,6 +705,18 @@ FullDensityMeasurementResult measure_density_parallel_race(uint32_t w, uint32_t 
             break;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    // If exact timed out, allow LFSR streaming to collect sufficient samples (at least ~500,000 windows)
+    // so that the empirical density estimate is statistically robust and non-zero
+    if (timed_out) {
+        auto wait_lfsr_start = std::chrono::high_resolution_clock::now();
+        while (pri_lfsr_windows.load(std::memory_order_relaxed) < 500000 ||
+               rev_lfsr_windows.load(std::memory_order_relaxed) < 500000) {
+            auto now = std::chrono::high_resolution_clock::now();
+            if (std::chrono::duration<double>(now - wait_lfsr_start).count() > 0.5) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
     }
 
     // Stop LFSR threads and cancel any remaining exact work
@@ -784,24 +801,21 @@ CanonicalMeasurementResult measure_canonical_density_race(uint32_t w, uint32_t k
     std::atomic<bool> exact_done{false};
     std::atomic<bool> exact_stop{false};
     std::atomic<bool> lfsr_stop{false};
-    boost::multiprecision::cpp_int exact_gc = 0;
+    std::atomic<uint64_t> can_lfsr_windows{0};
+    DensityRaceResult exact_race;
     LFSRDensityResult lfsr_res;
-    double exact_time = 0.0;
 
     auto t_start = std::chrono::high_resolution_clock::now();
 
     std::thread exact_thread([&]() {
-        auto t0 = std::chrono::high_resolution_clock::now();
-        exact_gc = prob_gc_can(w, k, order, &exact_stop);
-        auto t1 = std::chrono::high_resolution_clock::now();
-        if (!exact_stop.load(std::memory_order_relaxed) && exact_gc > 0) {
-            exact_time = std::chrono::duration<double>(t1 - t0).count();
+        exact_race = prob_gc_can_race(w, k, order, timeout_seconds, &exact_stop);
+        if (!exact_race.timed_out && exact_race.gc_count > 0) {
             exact_done.store(true, std::memory_order_release);
         }
     });
 
     std::thread lfsr_thread([&]() {
-        lfsr_res = simulate_lfsr_density(w, k, order, lfsr_stop, 0x123456789ABCDEF1ULL, true);
+        lfsr_res = simulate_lfsr_density(w, k, order, lfsr_stop, 0x123456789ABCDEF1ULL, true, &can_lfsr_windows);
     });
 
     bool timed_out = false;
@@ -819,24 +833,41 @@ CanonicalMeasurementResult measure_canonical_density_race(uint32_t w, uint32_t k
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
+    // If exact timed out, allow LFSR streaming to collect sufficient samples (at least ~500,000 windows)
+    // so that the empirical density estimate is statistically robust and non-zero
+    if (timed_out) {
+        auto wait_lfsr_start = std::chrono::high_resolution_clock::now();
+        while (can_lfsr_windows.load(std::memory_order_relaxed) < 500000) {
+            auto now = std::chrono::high_resolution_clock::now();
+            if (std::chrono::duration<double>(now - wait_lfsr_start).count() > 0.5) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+
     exact_stop.store(true, std::memory_order_relaxed);
     lfsr_stop.store(true, std::memory_order_relaxed);
     exact_thread.join();
     lfsr_thread.join();
 
-    if (!timed_out && exact_done.load(std::memory_order_acquire) && exact_time <= timeout_seconds) {
+    if (!timed_out && exact_done.load(std::memory_order_acquire) && exact_race.elapsed_seconds <= timeout_seconds) {
         res.is_exact = true;
-        res.winner = "prob_gc_can (Exact Canonical Windows Counting)";
-        res.gc_count = exact_gc;
-        res.density = calc_density(exact_gc, k, w);
+        res.winner = exact_race.winner;
+        res.gc_count = exact_race.gc_count;
+        res.density = calc_density(exact_race.gc_count, k, w);
         res.density_factor = (w + 1) * res.density;
-        res.elapsed_seconds = exact_time;
+        res.reversed_factor = res.density_factor;
+        res.dna_upper_bound = res.density;
+        res.dna_factor_upper_bound = res.density_factor;
+        res.elapsed_seconds = exact_race.elapsed_seconds;
     } else {
         res.is_exact = false;
         res.winner = "LFSR Simulation (63-bit)";
         res.gc_count = 0;
         res.density = lfsr_res.density;
         res.density_factor = lfsr_res.density_factor;
+        res.reversed_factor = res.density_factor;
+        res.dna_upper_bound = res.density;
+        res.dna_factor_upper_bound = res.density_factor;
         res.elapsed_seconds = lfsr_res.elapsed_seconds;
         res.lfsr_windows = lfsr_res.total_windows;
     }

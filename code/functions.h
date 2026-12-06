@@ -67,6 +67,11 @@ void update_counters(uint32_t w, uint32_t k, uint64_t nextbest, std::vector<uint
 // Greedy choice of a good 2-ary order in small space
 std::pair<std::vector<uint64_t>, uint64_t> ecogreed(uint32_t w, uint32_t k, double err, std::vector<uint64_t> gc, std::vector<uint64_t> nongc, std::vector<uint64_t> ans);
 
+// UHS completion: scans all (w+k-1)-bit windows via DFS and greedily ranks the most frequent unranked k-mers
+// until every (w+k-1)-bit window contains at least 1 ranked k-mer, leaving the rest at rank 2^k.
+uint64_t scan_missing_windows_dfs(uint32_t w, uint32_t k, const std::vector<uint64_t>& ans, std::vector<uint64_t>& kmer_freq);
+void complete_uhs_dfs(uint32_t w, uint32_t k, std::vector<uint64_t>& ans, uint64_t& current_rank, bool is_canonical);
+
 std::vector<uint64_t> get_random_order(uint32_t k);
 
 #endif // FUNCTIONS_H

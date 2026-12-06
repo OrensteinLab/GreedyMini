@@ -104,10 +104,115 @@ void update_counters(uint32_t w, uint32_t k, uint64_t nextbest, std::vector<uint
     }
 }
 
+static inline uint64_t rev_kmer_helper(uint64_t kmer, uint32_t k) {
+    uint64_t y = 0;
+    for (uint32_t i = 0; i < k; ++i) {
+        y = (y << 1) | ((kmer >> i) & 1ULL);
+    }
+    return y;
+}
+
+static void find_missing_windows_dfs(
+    uint64_t current_kmer,
+    uint32_t depth,
+    uint32_t w,
+    uint64_t mask_k,
+    const std::vector<uint64_t>& ans,
+    uint64_t n_kmers,
+    std::vector<uint64_t>& current_path,
+    std::vector<uint64_t>& kmer_freq,
+    uint64_t& missing_window_count
+) {
+    current_path[depth - 1] = current_kmer;
+    if (depth == w) {
+        missing_window_count++;
+        for (uint32_t i = 0; i < w; ++i) {
+            kmer_freq[current_path[i]]++;
+        }
+        return;
+    }
+
+    uint64_t next_0 = (current_kmer << 1) & mask_k;
+    if (ans[next_0] >= n_kmers) {
+        find_missing_windows_dfs(next_0, depth + 1, w, mask_k, ans, n_kmers, current_path, kmer_freq, missing_window_count);
+    }
+
+    uint64_t next_1 = ((current_kmer << 1) | 1ULL) & mask_k;
+    if (ans[next_1] >= n_kmers) {
+        find_missing_windows_dfs(next_1, depth + 1, w, mask_k, ans, n_kmers, current_path, kmer_freq, missing_window_count);
+    }
+}
+
+uint64_t scan_missing_windows_dfs(uint32_t w, uint32_t k, const std::vector<uint64_t>& ans, std::vector<uint64_t>& kmer_freq) {
+    uint64_t n_kmers = 1ULL << k;
+    uint64_t mask_k = n_kmers - 1;
+    std::fill(kmer_freq.begin(), kmer_freq.end(), 0ULL);
+    uint64_t missing_window_count = 0;
+    std::vector<uint64_t> current_path(w > 0 ? w : 1);
+
+    for (uint64_t start_kmer = 0; start_kmer < n_kmers; ++start_kmer) {
+        if (ans[start_kmer] >= n_kmers) {
+            find_missing_windows_dfs(start_kmer, 1, w, mask_k, ans, n_kmers, current_path, kmer_freq, missing_window_count);
+        }
+    }
+    return missing_window_count;
+}
+
+void complete_uhs_dfs(uint32_t w, uint32_t k, std::vector<uint64_t>& ans, uint64_t& current_rank, bool is_canonical) {
+    uint64_t n_kmers = 1ULL << k;
+    std::vector<uint64_t> kmer_freq(n_kmers, 0);
+
+    while (true) {
+        uint64_t missing = scan_missing_windows_dfs(w, k, ans, kmer_freq);
+        if (missing == 0) {
+            break;
+        }
+
+        uint64_t best_kmer = n_kmers;
+        uint64_t max_freq = 0;
+
+        if (is_canonical) {
+            for (uint64_t i = 0; i < n_kmers; ++i) {
+                if (ans[i] >= n_kmers) {
+                    uint64_t rev = rev_kmer_helper(i, k);
+                    uint64_t combined_freq = kmer_freq[i] + (rev != i ? kmer_freq[rev] : 0);
+                    if (combined_freq > max_freq) {
+                        max_freq = combined_freq;
+                        best_kmer = i;
+                    }
+                }
+            }
+            if (best_kmer < n_kmers) {
+                uint64_t rev = rev_kmer_helper(best_kmer, k);
+                ans[best_kmer] = current_rank;
+                ans[rev] = current_rank;
+                current_rank++;
+            } else {
+                break;
+            }
+        } else {
+            for (uint64_t i = 0; i < n_kmers; ++i) {
+                if (ans[i] >= n_kmers) {
+                    if (kmer_freq[i] > max_freq) {
+                        max_freq = kmer_freq[i];
+                        best_kmer = i;
+                    }
+                }
+            }
+            if (best_kmer < n_kmers) {
+                ans[best_kmer] = current_rank++;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 std::pair<std::vector<uint64_t>, uint64_t> ecogreed(uint32_t w, uint32_t k, double err, std::vector<uint64_t> gc, std::vector<uint64_t> nongc, std::vector<uint64_t> ans) {
     uint64_t n_kmers = 1ULL << k;
+    uint64_t rank = 0;
 
-    for (uint64_t rank = 0; rank < n_kmers; ++rank) {
+    for (rank = 0; rank < n_kmers; ++rank) {
         uint64_t nextbest = randcand(k, err, gc, nongc, rank);
 
         if (nextbest == n_kmers) {
@@ -116,6 +221,10 @@ std::pair<std::vector<uint64_t>, uint64_t> ecogreed(uint32_t w, uint32_t k, doub
         ans[nextbest] = rank;
         update_counters(w, k, nextbest, gc, nongc, ans, rank);
     }
+
+    // Complete into exact Universal Hitting Set (UHS) for all (w+k-1)-bit windows
+    complete_uhs_dfs(w, k, ans, rank, false);
+
     uint64_t gc_count = prob_gc(w, k, ans);
     return { ans, gc_count };
 }

@@ -34,17 +34,19 @@ bool is_canonical_order(const std::vector<uint64_t>& order, uint32_t k) {
     for (uint64_t i = 0; i < n_kmers; ++i) {
         if (order[i] != order[reverse_kmer(i, k)]) return false;
     }
-    // Also verify that the order has distinct compact ranks (no ties between different canonical pairs)
-    uint64_t expected_pairs = 0;
-    for (uint64_t i = 0; i < n_kmers; ++i) {
-        if (i <= reverse_kmer(i, k)) expected_pairs++;
+    // Verify that ranked UHS elements have distinct compact ranks (no ties among ranks < n_kmers)
+    uint64_t max_ranked = 0;
+    for (uint64_t x : order) {
+        if (x < n_kmers && x + 1 > max_ranked) max_ranked = x + 1;
     }
-    std::vector<bool> seen(expected_pairs, false);
+    if (max_ranked == 0) return true;
+    std::vector<bool> seen(max_ranked, false);
     for (uint64_t i = 0; i < n_kmers; ++i) {
         if (i <= reverse_kmer(i, k)) {
-            if (order[i] >= expected_pairs) return false;
-            if (seen[order[i]]) return false; // Duplicate rank between distinct pairs (ties)
-            seen[order[i]] = true;
+            if (order[i] < n_kmers) {
+                if (order[i] >= max_ranked || seen[order[i]]) return false;
+                seen[order[i]] = true;
+            }
         }
     }
     return true;
@@ -61,6 +63,7 @@ std::vector<uint64_t> make_canonical_order(const std::vector<uint64_t>& order, u
     std::vector<uint64_t> x(n_kmers, n_kmers);
     uint64_t currank = 0;
     for (uint64_t y : perm) {
+        if (order[y] >= n_kmers) break; // Keep 2^k placeholder!
         if (x[y] == n_kmers) {
             x[y] = currank;
             x[reverse_kmer(y, k)] = currank;
@@ -115,6 +118,10 @@ std::vector<uint64_t> get_explicitly_extended_canonical_order(const std::vector<
 
     std::vector<uint64_t> extended_order(new_size, new_size);
     for (size_t rank = 0; rank < can_pairs.size(); ++rank) {
+        if (can_pairs[rank].first >= orig_size) {
+            // Keep placeholder 2^(next_k) = new_size!
+            continue;
+        }
         uint64_t x = can_pairs[rank].second;
         uint64_t rev_x = reverse_kmer(x, next_k);
         extended_order[x] = static_cast<uint64_t>(rank);
@@ -124,13 +131,60 @@ std::vector<uint64_t> get_explicitly_extended_canonical_order(const std::vector<
     return extended_order;
 }
 
-static std::vector<uint64_t> inverted_can(uint32_t k, const std::vector<uint64_t>& perm) {
+uint64_t fill_placeholder_ranks(std::vector<uint64_t>& order, uint32_t k, bool is_canonical) {
+    if (order.empty()) return 0;
+    uint64_t n_kmers = 1ULL << k;
+    uint64_t unranked_count = 0;
+    uint64_t max_rank = 0;
+    bool has_ranked = false;
+
+    for (uint64_t r : order) {
+        if (r < n_kmers) {
+            if (!has_ranked || r > max_rank) {
+                max_rank = r;
+                has_ranked = true;
+            }
+        } else {
+            unranked_count++;
+        }
+    }
+
+    if (unranked_count == 0) return 0;
+
+    uint64_t next_rank = has_ranked ? (max_rank + 1) : 0;
+
+    if (is_canonical) {
+        for (uint64_t x = 0; x < n_kmers && x < order.size(); ++x) {
+            if (order[x] >= n_kmers) {
+                uint64_t rev_x = reverse_kmer(x, k);
+                order[x] = next_rank;
+                if (rev_x < order.size()) {
+                    order[rev_x] = next_rank;
+                }
+                next_rank++;
+            }
+        }
+    } else {
+        for (uint64_t x = 0; x < n_kmers && x < order.size(); ++x) {
+            if (order[x] >= n_kmers) {
+                order[x] = next_rank++;
+            }
+        }
+    }
+
+    return unranked_count;
+}
+
+static std::vector<uint64_t> inverted_can(uint32_t k, const std::vector<uint64_t>& perm, uint64_t limit_size = 0) {
     uint64_t n_kmers = 1ULL << k;
     std::vector<uint64_t> x(n_kmers, n_kmers);
-    for (size_t i = 0; i < perm.size(); ++i) {
+    size_t sz = (limit_size > 0 && limit_size <= perm.size()) ? static_cast<size_t>(limit_size) : perm.size();
+    for (size_t i = 0; i < sz; ++i) {
         uint64_t y = perm[i];
-        x[y] = i;
-        x[reverse_kmer(y, k)] = i;
+        if (y < n_kmers) {
+            x[y] = i;
+            x[reverse_kmer(y, k)] = i;
+        }
     }
     return x;
 }
@@ -402,10 +456,10 @@ static uint64_t sufcnt_dp(uint64_t rank, uint32_t w, uint32_t k, uint64_t mask10
 }
 
 // ============================================================================
-// prob_gc_can (Counts charged windows for canonical order)
+// Exact Canonical Density (DFS, DP, and Race)
 // ============================================================================
 
-boost::multiprecision::cpp_int prob_gc_can(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>* stop_flag) {
+boost::multiprecision::cpp_int prob_gc_can_dfs(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>* stop_flag) {
     uint64_t n_kmers = 1ULL << k;
     uint64_t size = 0;
     for (uint64_t x : order) {
@@ -421,34 +475,169 @@ boost::multiprecision::cpp_int prob_gc_can(uint32_t w, uint32_t k, const std::ve
     std::vector<uint64_t> perm(size);
     for (uint64_t i = 0; i < size; ++i) {
         auto it = std::find(order.begin(), order.end(), i);
-        perm[i] = std::distance(order.begin(), it);
+        if (it != order.end()) {
+            perm[i] = std::distance(order.begin(), it);
+        } else {
+            perm[i] = 0;
+        }
     }
 
     cpp_int GCcount = 0;
-    if (w > k) {
-        std::vector<uint64_t> old_vec(n_kmers, 0);
-        std::vector<uint64_t> new_vec(n_kmers, 0);
-        std::vector<uint64_t> fin;
-        uint64_t rank = 0;
-        while (rank < size) {
-            if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return 0;
-            GCcount += prefcnt_dp(rank, w, k, mask11, perm, revkmer, order, old_vec, new_vec);
-            rank++;
-            if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return 0;
-            GCcount += sufcnt_dp(rank, w, k, mask10, mask11, perm, revkmer, order, old_vec, new_vec, fin);
-        }
-    } else {
-        uint64_t rank = 0;
-        while (rank < size) {
-            if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return 0;
-            GCcount += prefcnt_dfs(rank, w, mask11, perm, revkmer, order);
-            rank++;
-            if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return 0;
-            GCcount += sufcnt_dfs(rank, w, mask10, perm, revkmer, order);
+    uint64_t rank = 0;
+    while (rank < size) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return 0;
+        GCcount += prefcnt_dfs(rank, w, mask11, perm, revkmer, order);
+        rank++;
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return 0;
+        GCcount += sufcnt_dfs(rank, w, mask10, perm, revkmer, order);
+    }
+    return GCcount;
+}
+
+boost::multiprecision::cpp_int prob_gc_can_dp(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>* stop_flag) {
+    if (w <= k) return prob_gc_can_dfs(w, k, order, stop_flag);
+    uint64_t n_kmers = 1ULL << k;
+    uint64_t size = 0;
+    for (uint64_t x : order) {
+        if (x < n_kmers && x + 1 > size) size = x + 1;
+    }
+    if (size == 0) return 0;
+
+    uint64_t mask11 = (1ULL << k) - 1;
+    uint64_t mask10 = 1ULL << (k - 1);
+    std::vector<uint64_t> revkmer(n_kmers);
+    for (uint64_t x = 0; x < n_kmers; ++x) revkmer[x] = reverse_kmer(x, k);
+
+    // Assign non-assigned ranks in lex order up to temp to populate the full DP transition space
+    std::vector<uint64_t> order1 = order;
+    uint64_t temp = size;
+    for (uint64_t i = 0; i < n_kmers; ++i) {
+        if (order1[i] >= n_kmers) {
+            order1[i] = temp;
+            order1[revkmer[i]] = temp;
+            temp++;
         }
     }
 
+    std::vector<uint64_t> perm(temp);
+    for (uint64_t i = 0; i < temp; ++i) {
+        auto it = std::find(order1.begin(), order1.end(), i);
+        if (it != order1.end()) {
+            perm[i] = std::distance(order1.begin(), it);
+        } else {
+            perm[i] = 0;
+        }
+    }
+
+    cpp_int GCcount = 0;
+    std::vector<uint64_t> old_vec(n_kmers, 0);
+    std::vector<uint64_t> new_vec(n_kmers, 0);
+    std::vector<uint64_t> fin;
+    uint64_t rank = 0;
+    while (rank < size) {
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return 0;
+        GCcount += prefcnt_dp(rank, w, k, mask11, perm, revkmer, order1, old_vec, new_vec);
+        rank++;
+        if (stop_flag && stop_flag->load(std::memory_order_relaxed)) return 0;
+        GCcount += sufcnt_dp(rank, w, k, mask10, mask11, perm, revkmer, order1, old_vec, new_vec, fin);
+    }
     return GCcount;
+}
+
+DensityRaceResult prob_gc_can_race(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, double max_time_seconds, const std::atomic<bool>* external_cancel) {
+    DensityRaceResult res;
+    if (w == 0 || order.empty() || k == 0) return res;
+
+    if (w <= k) {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        res.gc_count = prob_gc_can_dfs(w, k, order, external_cancel);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        res.elapsed_seconds = std::chrono::duration<double>(t1 - t0).count();
+        res.winner = "prob_gc_can_dfs (Exact Canonical DFS Windows Counting)";
+        res.timed_out = (external_cancel && external_cancel->load(std::memory_order_relaxed));
+        return res;
+    }
+
+    std::atomic<bool> stop_flag{false};
+    std::atomic<bool> dfs_done{false};
+    std::atomic<bool> dp_done{false};
+
+    cpp_int dfs_res = 0;
+    cpp_int dp_res = 0;
+    double dfs_time = 0.0;
+    double dp_time = 0.0;
+
+    auto t_start = std::chrono::high_resolution_clock::now();
+
+    std::thread dfs_thread([&]() {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        cpp_int val = prob_gc_can_dfs(w, k, order, &stop_flag);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        if (!stop_flag.load(std::memory_order_relaxed) && val > 0) {
+            dfs_res = val;
+            dfs_time = std::chrono::duration<double>(t1 - t0).count();
+            dfs_done.store(true, std::memory_order_release);
+        }
+    });
+
+    std::thread dp_thread([&]() {
+        auto t0 = std::chrono::high_resolution_clock::now();
+        cpp_int val = prob_gc_can_dp(w, k, order, &stop_flag);
+        auto t1 = std::chrono::high_resolution_clock::now();
+        if (!stop_flag.load(std::memory_order_relaxed) && val > 0) {
+            dp_res = val;
+            dp_time = std::chrono::duration<double>(t1 - t0).count();
+            dp_done.store(true, std::memory_order_release);
+        }
+    });
+
+    while (true) {
+        auto now = std::chrono::high_resolution_clock::now();
+        double elapsed = std::chrono::duration<double>(now - t_start).count();
+
+        if (external_cancel && external_cancel->load(std::memory_order_relaxed)) {
+            stop_flag.store(true, std::memory_order_relaxed);
+            res.timed_out = true;
+            break;
+        }
+
+        if (dfs_done.load(std::memory_order_acquire)) {
+            stop_flag.store(true, std::memory_order_relaxed);
+            res.gc_count = dfs_res;
+            res.winner = "prob_gc_can_dfs (Exact Canonical DFS Windows Counting)";
+            res.elapsed_seconds = dfs_time;
+            res.timed_out = false;
+            break;
+        }
+
+        if (dp_done.load(std::memory_order_acquire)) {
+            stop_flag.store(true, std::memory_order_relaxed);
+            res.gc_count = dp_res;
+            res.winner = "prob_gc_can_dp (Exact Canonical DP Windows Counting)";
+            res.elapsed_seconds = dp_time;
+            res.timed_out = false;
+            break;
+        }
+
+        if (elapsed >= max_time_seconds) {
+            stop_flag.store(true, std::memory_order_relaxed);
+            res.timed_out = true;
+            break;
+        }
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    stop_flag.store(true, std::memory_order_relaxed);
+    dfs_thread.join();
+    dp_thread.join();
+
+    return res;
+}
+
+boost::multiprecision::cpp_int prob_gc_can(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>* stop_flag) {
+    if (w <= k) return prob_gc_can_dfs(w, k, order, stop_flag);
+    return prob_gc_can_dp(w, k, order, stop_flag);
 }
 
 // ============================================================================
@@ -529,16 +718,8 @@ std::pair<std::vector<uint64_t>, boost::multiprecision::cpp_int> greedycan(
         }
     }
 
-    // Complete non-assigned ranks in lexicographical order (matching GMcan.py)
-    // to guarantee an exact, dense canonical permutation without gaps or unassigned values.
-    uint64_t temp = rank;
-    for (uint64_t i = 0; i < n_kmers; ++i) {
-        if (ans[i] >= n_kmers) {
-            ans[i] = temp;
-            ans[revkmer[i]] = temp;
-            temp++;
-        }
-    }
+    // Complete into exact Canonical Universal Hitting Set (UHS) for all (w+k-1)-bit windows
+    complete_uhs_dfs(w, k, ans, rank, true);
 
     cpp_int gc_count = prob_gc_can(w, k, ans);
     return { ans, gc_count };
@@ -559,7 +740,12 @@ SwapperResult benchmark_swap_can_dfs_1s(uint32_t w, uint32_t k, const std::vecto
     for (uint64_t x : initial_order) {
         if (x < n_kmers && x + 1 > size) size = x + 1;
     }
-    if (size == 0) size = n_kmers;
+    if (size < 2) {
+        SwapperResult res;
+        res.best_order = initial_order;
+        res.algorithm = "swap_can_dfs";
+        return res;
+    }
 
     uint64_t mask11 = (1ULL << k) - 1;
     uint64_t mask10 = 1ULL << (k - 1);
@@ -570,7 +756,11 @@ SwapperResult benchmark_swap_can_dfs_1s(uint32_t w, uint32_t k, const std::vecto
     std::vector<uint64_t> perm(size);
     for (uint64_t i = 0; i < size; ++i) {
         auto it = std::find(o1.begin(), o1.end(), i);
-        perm[i] = std::distance(o1.begin(), it);
+        if (it != o1.end()) {
+            perm[i] = std::distance(o1.begin(), it);
+        } else {
+            perm[i] = 0;
+        }
     }
 
     cpp_int GCcount = prob_gc_can(w, k, o1);
@@ -628,13 +818,13 @@ SwapperResult benchmark_swap_can_dfs_1s(uint32_t w, uint32_t k, const std::vecto
             n_swaps++;
             if (GCcount < best_GCcount) {
                 best_GCcount = GCcount;
-                best_order = inverted_can(k, perm);
+                best_order = inverted_can(k, perm, size);
             }
         } else if (gap > 0 || (gap == 0 && (tries & 1))) {
             o1[u] -= 1;
             if (revu != u) o1[revu] -= 1;
             o1[v] += 1;
-            if (revv != v) o1[revv] -= 1;
+            if (revv != v) o1[revv] += 1;
             std::swap(perm[rank], perm[rank + 1]);
         }
         tries++;
@@ -667,7 +857,12 @@ SwapperResult benchmark_swap_can_dp_1s(uint32_t w, uint32_t k, const std::vector
     for (uint64_t x : initial_order) {
         if (x < n_kmers && x + 1 > size) size = x + 1;
     }
-    if (size == 0) size = n_kmers;
+    if (size < 2) {
+        SwapperResult res;
+        res.best_order = initial_order;
+        res.algorithm = "swap_can_dp";
+        return res;
+    }
 
     uint64_t mask11 = (1ULL << k) - 1;
     uint64_t mask10 = 1ULL << (k - 1);
@@ -675,17 +870,30 @@ SwapperResult benchmark_swap_can_dp_1s(uint32_t w, uint32_t k, const std::vector
     for (uint64_t x = 0; x < n_kmers; ++x) revkmer[x] = reverse_kmer(x, k);
 
     std::vector<uint64_t> o1 = initial_order;
-    std::vector<uint64_t> perm(size);
-    for (uint64_t i = 0; i < size; ++i) {
+    uint64_t temp = size;
+    for (uint64_t i = 0; i < n_kmers; ++i) {
+        if (o1[i] >= n_kmers) {
+            o1[i] = temp;
+            o1[revkmer[i]] = temp;
+            temp++;
+        }
+    }
+
+    std::vector<uint64_t> perm(temp);
+    for (uint64_t i = 0; i < temp; ++i) {
         auto it = std::find(o1.begin(), o1.end(), i);
-        perm[i] = std::distance(o1.begin(), it);
+        if (it != o1.end()) {
+            perm[i] = std::distance(o1.begin(), it);
+        } else {
+            perm[i] = 0;
+        }
     }
 
     std::vector<uint64_t> old_vec(n_kmers, 0);
     std::vector<uint64_t> new_vec(n_kmers, 0);
     std::vector<uint64_t> fin;
 
-    cpp_int GCcount = prob_gc_can(w, k, o1);
+    cpp_int GCcount = prob_gc_can(w, k, initial_order);
     auto t_init_end = std::chrono::high_resolution_clock::now();
     double init_proc_time = std::chrono::duration<double>(t_init_end - t_init_start).count();
 
@@ -739,7 +947,7 @@ SwapperResult benchmark_swap_can_dp_1s(uint32_t w, uint32_t k, const std::vector
             n_swaps++;
             if (GCcount < best_GCcount) {
                 best_GCcount = GCcount;
-                best_order = inverted_can(k, perm);
+                best_order = inverted_can(k, perm, size);
             }
         } else if (gap > 0 || (gap == 0 && (tries & 1))) {
             o1[u] -= 1;
@@ -781,7 +989,13 @@ static SwapperResult timed_attempt_swap_can_dfs(uint32_t w, uint32_t k,
     for (uint64_t x : initial_order) {
         if (x < n_kmers && x + 1 > size) size = x + 1;
     }
-    if (size == 0) size = n_kmers;
+    if (size < 2) {
+        SwapperResult res;
+        res.best_order = initial_order;
+        res.best_gc_count = prob_gc_can(w, k, initial_order);
+        res.algorithm = "swap_can_dfs";
+        return res;
+    }
 
     uint64_t mask11 = (1ULL << k) - 1;
     uint64_t mask10 = 1ULL << (k - 1);
@@ -792,11 +1006,15 @@ static SwapperResult timed_attempt_swap_can_dfs(uint32_t w, uint32_t k,
     std::vector<uint64_t> perm(size);
     for (uint64_t i = 0; i < size; ++i) {
         auto it = std::find(o1.begin(), o1.end(), i);
-        perm[i] = std::distance(o1.begin(), it);
+        if (it != o1.end()) {
+            perm[i] = std::distance(o1.begin(), it);
+        } else {
+            perm[i] = 0;
+        }
     }
 
     cpp_int GCcount = prob_gc_can(w, k, o1);
-    std::vector<uint64_t> best_order = o1;
+    std::vector<uint64_t> best_order = inverted_can(k, perm, size);
     cpp_int best_GCcount = GCcount;
     if (global_tracker) global_tracker->update(best_GCcount);
 
@@ -851,7 +1069,7 @@ static SwapperResult timed_attempt_swap_can_dfs(uint32_t w, uint32_t k,
                 batch_swaps++;
                 if (GCcount < best_GCcount) {
                     best_GCcount = GCcount;
-                    best_order = inverted_can(k, perm);
+                    best_order = inverted_can(k, perm, size);
                     if (global_tracker) global_tracker->update(best_GCcount);
                 }
             } else if (gap > 0 || (gap == 0 && (step & 1))) {
@@ -883,12 +1101,22 @@ static SwapperResult timed_attempt_swap_can_dp(uint32_t w, uint32_t k,
                                                uint64_t seed,
                                                std::atomic<uint64_t>& total_swaps_counter,
                                                GlobalBestTracker* global_tracker) {
+    if (w <= k) {
+        return timed_attempt_swap_can_dfs(w, k, initial_order, duration_seconds, calibrated_rate, seed, total_swaps_counter, global_tracker);
+    }
+
     uint64_t n_kmers = 1ULL << k;
     uint64_t size = 0;
     for (uint64_t x : initial_order) {
         if (x < n_kmers && x + 1 > size) size = x + 1;
     }
-    if (size == 0) size = n_kmers;
+    if (size < 2) {
+        SwapperResult res;
+        res.best_order = initial_order;
+        res.best_gc_count = prob_gc_can(w, k, initial_order);
+        res.algorithm = "swap_can_dp";
+        return res;
+    }
 
     uint64_t mask11 = (1ULL << k) - 1;
     uint64_t mask10 = 1ULL << (k - 1);
@@ -896,18 +1124,31 @@ static SwapperResult timed_attempt_swap_can_dp(uint32_t w, uint32_t k,
     for (uint64_t x = 0; x < n_kmers; ++x) revkmer[x] = reverse_kmer(x, k);
 
     std::vector<uint64_t> o1 = initial_order;
-    std::vector<uint64_t> perm(size);
-    for (uint64_t i = 0; i < size; ++i) {
+    uint64_t temp = size;
+    for (uint64_t i = 0; i < n_kmers; ++i) {
+        if (o1[i] >= n_kmers) {
+            o1[i] = temp;
+            o1[revkmer[i]] = temp;
+            temp++;
+        }
+    }
+
+    std::vector<uint64_t> perm(temp);
+    for (uint64_t i = 0; i < temp; ++i) {
         auto it = std::find(o1.begin(), o1.end(), i);
-        perm[i] = std::distance(o1.begin(), it);
+        if (it != o1.end()) {
+            perm[i] = std::distance(o1.begin(), it);
+        } else {
+            perm[i] = 0;
+        }
     }
 
     std::vector<uint64_t> old_vec(n_kmers, 0);
     std::vector<uint64_t> new_vec(n_kmers, 0);
     std::vector<uint64_t> fin;
 
-    cpp_int GCcount = prob_gc_can(w, k, o1);
-    std::vector<uint64_t> best_order = o1;
+    cpp_int GCcount = prob_gc_can(w, k, initial_order);
+    std::vector<uint64_t> best_order = inverted_can(k, perm, size);
     cpp_int best_GCcount = GCcount;
     if (global_tracker) global_tracker->update(best_GCcount);
 
@@ -962,7 +1203,7 @@ static SwapperResult timed_attempt_swap_can_dp(uint32_t w, uint32_t k,
                 batch_swaps++;
                 if (GCcount < best_GCcount) {
                     best_GCcount = GCcount;
-                    best_order = inverted_can(k, perm);
+                    best_order = inverted_can(k, perm, size);
                     if (global_tracker) global_tracker->update(best_GCcount);
                 }
             } else if (gap > 0 || (gap == 0 && (step & 1))) {
@@ -988,58 +1229,173 @@ static SwapperResult timed_attempt_swap_can_dp(uint32_t w, uint32_t k,
 }
 
 // ============================================================================
-// Auto-Calibrated Swapper for Canonical Orders
+// Auto-Calibrated Swapper for Canonical Orders (1s Race)
 // ============================================================================
+
+SwapperBenchmarkComparison benchmark_both_canonical_swappers(const std::vector<uint64_t>& order, uint32_t w, uint32_t k, bool verbose, const std::string& forced_algo) {
+    SwapperBenchmarkComparison comp;
+
+    if (forced_algo == "swap_can_dfs" || forced_algo == "dfs") {
+        if (verbose) {
+            std::cout << "\n======================================================\n";
+            std::cout << " [Canonical Swapper Calibration] SwapCanDFS forced/re-selected.\n";
+            std::cout << " Calibrating SwapCanDFS rate (1.0s)...\n";
+            std::cout << "======================================================\n";
+        }
+        comp.dfs_result = benchmark_swap_can_dfs_1s(w, k, order);
+        comp.dfs_valid = (comp.dfs_result.tries >= 1);
+        double rate_dfs = 0.0;
+        if (comp.dfs_valid) {
+            rate_dfs = static_cast<double>(comp.dfs_result.tries) / std::max(0.001, comp.dfs_result.swap_time);
+            comp.winner = "swap_can_dfs";
+            comp.winner_rate = rate_dfs;
+        } else {
+            comp.winner = "none";
+            comp.winner_rate = 0.0;
+        }
+        if (verbose && comp.dfs_valid) {
+            std::cout << "  SwapCanDFS: initial setup: " << std::fixed << std::setprecision(4)
+                      << comp.dfs_result.initial_proc_time << " s | "
+                      << comp.dfs_result.tries << " iterations, "
+                      << comp.dfs_result.accepted_swaps << " accepted swaps ("
+                      << std::fixed << std::setprecision(0) << rate_dfs << " iter/s)\n";
+            std::cout << "------------------------------------------------------\n";
+            std::cout << "  Selected: SwapCanDFS\n";
+            std::cout << "------------------------------------------------------\n";
+        }
+        return comp;
+    }
+
+    if (forced_algo == "swap_can_dp" || forced_algo == "dp") {
+        if (w > k) {
+            if (verbose) {
+                std::cout << "\n======================================================\n";
+                std::cout << " [Canonical Swapper Calibration] SwapCanDP forced/re-selected.\n";
+                std::cout << " Calibrating SwapCanDP rate (1.0s)...\n";
+                std::cout << "======================================================\n";
+            }
+            comp.dp_result = benchmark_swap_can_dp_1s(w, k, order);
+            comp.dp_valid = (comp.dp_result.tries >= 1);
+            double rate_dp = 0.0;
+            if (comp.dp_valid) {
+                rate_dp = static_cast<double>(comp.dp_result.tries) / std::max(0.001, comp.dp_result.swap_time);
+                comp.winner = "swap_can_dp";
+                comp.winner_rate = rate_dp;
+            } else {
+                comp.winner = "none";
+                comp.winner_rate = 0.0;
+            }
+            if (verbose && comp.dp_valid) {
+                std::cout << "  SwapCanDP: initial setup: " << std::fixed << std::setprecision(4)
+                          << comp.dp_result.initial_proc_time << " s | "
+                          << comp.dp_result.tries << " iterations, "
+                          << comp.dp_result.accepted_swaps << " accepted swaps ("
+                          << std::fixed << std::setprecision(0) << rate_dp << " iter/s)\n";
+                std::cout << "------------------------------------------------------\n";
+                std::cout << "  Selected: SwapCanDP\n";
+                std::cout << "------------------------------------------------------\n";
+            }
+            return comp;
+        }
+    }
+
+    if (verbose) {
+        std::cout << "\n======================================================\n";
+        std::cout << " [Canonical Swapper Calibration] Testing SwapCanDFS vs SwapCanDP (1s)\n";
+        std::cout << " Measuring swap throughput after initial setup...\n";
+        std::cout << "======================================================\n";
+    }
+
+    // 1. Benchmark SwapCanDFS (1.0s)
+    comp.dfs_result = benchmark_swap_can_dfs_1s(w, k, order);
+    comp.dfs_valid = (comp.dfs_result.tries >= 1);
+    double rate_dfs = 0.0;
+    if (comp.dfs_valid) {
+        rate_dfs = static_cast<double>(comp.dfs_result.tries) / std::max(0.001, comp.dfs_result.swap_time);
+    }
+    if (verbose) {
+        std::cout << "  [1/2] SwapCanDFS: initial setup: " << std::fixed << std::setprecision(4) 
+                  << comp.dfs_result.initial_proc_time << " s | ";
+        if (comp.dfs_valid) {
+            std::cout << comp.dfs_result.tries << " iterations, " 
+                      << comp.dfs_result.accepted_swaps << " accepted swaps ("
+                      << std::fixed << std::setprecision(0) << rate_dfs << " iter/s)\n";
+        } else {
+            std::cout << comp.dfs_result.tries << " iterations (< 1 iteration completed in test window!)\n";
+        }
+    }
+
+    // 2. Benchmark SwapCanDP (1.0s, only if w > k)
+    double rate_dp = 0.0;
+    if (w > k) {
+        comp.dp_result = benchmark_swap_can_dp_1s(w, k, order);
+        comp.dp_valid = (comp.dp_result.tries >= 1);
+        if (comp.dp_valid) {
+            rate_dp = static_cast<double>(comp.dp_result.tries) / std::max(0.001, comp.dp_result.swap_time);
+        }
+        if (verbose) {
+            std::cout << "  [2/2] SwapCanDP:  initial setup: " << std::fixed << std::setprecision(4) 
+                      << comp.dp_result.initial_proc_time << " s | ";
+            if (comp.dp_valid) {
+                std::cout << comp.dp_result.tries << " iterations, " 
+                          << comp.dp_result.accepted_swaps << " accepted swaps ("
+                          << std::fixed << std::setprecision(0) << rate_dp << " iter/s)\n";
+            } else {
+                std::cout << comp.dp_result.tries << " iterations (< 1 iteration completed in test window!)\n";
+            }
+        }
+    } else {
+        comp.dp_valid = false;
+        if (verbose) {
+            std::cout << "  [2/2] SwapCanDP:  N/A (DP requires w > k; current w=" << w << ", k=" << k << ")\n";
+        }
+    }
+
+    // 3. Select faster based on empirical throughput rate (no ranges!)
+    if (!comp.dfs_valid && !comp.dp_valid) {
+        comp.winner = "none";
+        comp.winner_rate = 0.0;
+        if (verbose) {
+            std::cout << "------------------------------------------------------\n";
+            std::cout << "  WARNING: Neither canonical algorithm completed >= 1 iteration in 1.0s!\n";
+            std::cout << "------------------------------------------------------\n";
+        }
+    } else if (comp.dp_valid && (!comp.dfs_valid || rate_dp > rate_dfs)) {
+        comp.winner = "swap_can_dp";
+        comp.winner_rate = rate_dp;
+        if (verbose) {
+            std::cout << "------------------------------------------------------\n";
+            std::cout << "  Selected: SwapCanDP (" << std::fixed << std::setprecision(0) << rate_dp << " iter/s > " 
+                      << rate_dfs << " iter/s)\n";
+            std::cout << "------------------------------------------------------\n";
+        }
+    } else {
+        comp.winner = "swap_can_dfs";
+        comp.winner_rate = rate_dfs;
+        if (verbose) {
+            std::cout << "------------------------------------------------------\n";
+            std::cout << "  Selected: SwapCanDFS (" << std::fixed << std::setprecision(0) << rate_dfs << " iter/s"
+                      << (comp.dp_valid ? (" >= " + std::to_string(static_cast<uint64_t>(rate_dp)) + " iter/s)") : ")") << "\n";
+            std::cout << "------------------------------------------------------\n";
+        }
+    }
+
+    return comp;
+}
 
 SwapperResult run_swapper_can_auto(const std::vector<uint64_t>& order, uint32_t w, uint32_t k,
                                    double max_time_seconds, uint32_t n_cores,
                                    double report_interval_seconds, bool verbose,
                                    const std::string& forced_algo) {
-    if (verbose) {
-        std::cout << "\n[Canonical Swapper] Running 1-second calibration...\n";
-    }
+    SwapperBenchmarkComparison comp = benchmark_both_canonical_swappers(order, w, k, verbose, forced_algo);
+    std::string winner = comp.winner;
+    if (winner == "none") winner = "swap_can_dfs";
+    double winner_rate = comp.winner_rate;
 
-    SwapperResult dfs_bench = benchmark_swap_can_dfs_1s(w, k, order);
-    SwapperResult dp_bench;
-    if (w > k) {
-        dp_bench = benchmark_swap_can_dp_1s(w, k, order);
-    }
+    SwapperResult dfs_bench = comp.dfs_result;
+    SwapperResult dp_bench = comp.dp_result;
 
-    std::string winner = "swap_can_dfs";
-    double dfs_rate = calc_swapper_rate(dfs_bench);
-    double dp_rate = (w > k) ? calc_swapper_rate(dp_bench) : 0.0;
-    double winner_rate = dfs_rate;
-
-    if (w > k && dp_rate > dfs_rate) {
-        winner = "swap_can_dp";
-        winner_rate = dp_rate;
-    }
-
-    if (!forced_algo.empty()) {
-        if (forced_algo == "dfs" || forced_algo == "swap_can_dfs") {
-            winner = "swap_can_dfs";
-            winner_rate = dfs_rate;
-        } else if (forced_algo == "dp" || forced_algo == "swap_can_dp") {
-            if (w > k) {
-                winner = "swap_can_dp";
-                winner_rate = dp_rate;
-            }
-        }
-    }
-
-    if (verbose) {
-        std::cout << "  SwapDFS (Can): " << std::fixed << std::setprecision(0) << dfs_rate
-                  << " iter/s (" << dfs_bench.accepted_swaps << " swaps)\n";
-        if (w > k) {
-            std::cout << "  SwapDP  (Can): " << std::fixed << std::setprecision(0) << dp_rate
-                      << " iter/s (" << dp_bench.accepted_swaps << " swaps)\n";
-        } else {
-            std::cout << "  SwapDP  (Can): N/A (requires w > k)\n";
-        }
-        std::cout << "  -> Selected Algorithm: " << winner << " (" << std::fixed << std::setprecision(0) << winner_rate << " iter/s)\n\n";
-    }
-
-    if (max_time_seconds <= 2.0) {
+    if (max_time_seconds <= (w > k ? 2.0 : 1.0)) {
         return (winner == "swap_can_dp") ? dp_bench : dfs_bench;
     }
 
@@ -1266,19 +1622,10 @@ void run_swapper_can_multi_candidates(std::vector<CandidateOrder>& candidates,
 
     // Calibrate on candidate 0
     std::cout << "Calibrating 1s on Candidate 0 to select optimal canonical algorithm...\n";
-    SwapperResult dfs_cal = benchmark_swap_can_dfs_1s(w, k, candidates[0].order);
-    SwapperResult dp_cal;
-    if (w > k) dp_cal = benchmark_swap_can_dp_1s(w, k, candidates[0].order);
-
-    std::string winner_algo = "swap_can_dfs";
-    double dfs_rate = calc_swapper_rate(dfs_cal);
-    double dp_rate = (w > k) ? calc_swapper_rate(dp_cal) : 0.0;
-    double winner_rate = dfs_rate;
-    if (w > k && dp_rate > dfs_rate) {
-        winner_algo = "swap_can_dp";
-        winner_rate = dp_rate;
-    }
-    std::cout << "Calibration winner: " << winner_algo << " (" << std::fixed << std::setprecision(0) << winner_rate << " iter/s)\n\n";
+    SwapperBenchmarkComparison comp = benchmark_both_canonical_swappers(candidates[0].order, w, k, true);
+    std::string winner_algo = comp.winner;
+    if (winner_algo == "none") winner_algo = "swap_can_dfs";
+    double winner_rate = comp.winner_rate;
 
     GlobalBestTracker tracker(candidates[0].gc_count, (w + k > 62));
     for (const auto& c : candidates) tracker.update(c.gc_count);

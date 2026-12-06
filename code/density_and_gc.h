@@ -25,7 +25,7 @@ struct LFSRDensityResult {
 };
 
 // Simulates a random bitstream using a fast 63-bit LFSR, computing minimizer spots on the fly
-LFSRDensityResult simulate_lfsr_density(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>& stop_flag, uint64_t seed = 0x123456789ABCDEF1ULL, bool canonical = false);
+LFSRDensityResult simulate_lfsr_density(uint32_t w, uint32_t k, const std::vector<uint64_t>& order, const std::atomic<bool>& stop_flag, uint64_t seed = 0x123456789ABCDEF1ULL, bool canonical = false, std::atomic<uint64_t>* progress_windows = nullptr);
 
 struct FullDensityMeasurementResult {
     bool exact_won = false;
@@ -63,6 +63,9 @@ struct CanonicalMeasurementResult {
     boost::multiprecision::cpp_int gc_count = 0;
     double density = 0.0;
     double density_factor = 0.0;
+    double reversed_factor = 0.0;
+    double dna_upper_bound = 0.0;
+    double dna_factor_upper_bound = 0.0;
     double elapsed_seconds = 0.0;
     uint64_t lfsr_windows = 0;
 };
